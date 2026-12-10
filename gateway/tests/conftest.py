@@ -31,6 +31,7 @@ def gateway_settings() -> Settings:
         primary_base_url=HttpUrl("https://provider.test/v1"),
         primary_api_key=SecretStr("provider-test-key"),
         primary_tier_3_model="model-a",
+        router_model_path=None,
     )
 
 

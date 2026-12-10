@@ -15,7 +15,7 @@ from pydantic import HttpUrl, SecretStr
 
 from gateway.app import create_app
 from gateway.app.contracts import ChatCompletionRequest, TextMessage, Tier
-from gateway.app.router import ComplexityRouter, _OnnxScorer
+from gateway.app.router import DEFAULT_ROUTER_ARTIFACT, ComplexityRouter, _OnnxScorer
 from gateway.app.settings import Settings
 
 CORPUS: tuple[tuple[str, float, Tier], ...] = (
@@ -41,6 +41,33 @@ def request_for(user_text: str) -> ChatCompletionRequest:
     return ChatCompletionRequest(
         model="routelens-auto", messages=[TextMessage(role="user", content=user_text)]
     )
+
+
+@pytest.mark.asyncio
+async def test_bundled_default_router_uses_text_and_embedded_vocabulary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ROUTELENS_ROUTER_MODEL_PATH", raising=False)
+    path = Settings(_env_file=None).router_model_path
+    assert path == DEFAULT_ROUTER_ARTIFACT
+    standalone = tmp_path / "router.onnx"
+    standalone.write_bytes(path.read_bytes())
+    router = await ComplexityRouter.load(standalone, timeout_ms=1000)
+    try:
+        for prompt, tier in (
+            ("Hello there!", "tier_1"),
+            (
+                "Derive the time and space complexity of a dynamic program for "
+                "scheduling jobs with deadlines and dependencies, prove the recurrence, "
+                "and show why a greedy choice fails.",
+                "tier_3",
+            ),
+        ):
+            decision = await router.route(request_for(prompt))
+            assert decision.reason == "onnx_score"
+            assert decision.selected_tier == tier
+    finally:
+        router.close()
 
 
 @pytest.fixture

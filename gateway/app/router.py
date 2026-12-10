@@ -19,6 +19,14 @@ from .contracts import (
     RoutingReason,
     tier_for_score,
 )
+from .router_features import (
+    DEFAULT_ROUTER_ARTIFACT as DEFAULT_ROUTER_ARTIFACT,
+)
+from .router_features import (
+    TEXT_FEATURES_KEY,
+    TextFeaturesMetadata,
+    TextVectorizer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +79,8 @@ class _OnnxScorer:
             str(path), sess_options=options, providers=["CPUExecutionProvider"]
         )
 
-        version: int = session.get_modelmeta().version
+        model_metadata = session.get_modelmeta()
+        version: int = model_metadata.version
         if version < 1:
             raise ValueError(
                 "the complexity model requires a positive ONNX model_version"
@@ -79,11 +88,22 @@ class _OnnxScorer:
         inputs, outputs = session.get_inputs(), session.get_outputs()
         if len(inputs) != 1 or len(outputs) != 1:
             raise ValueError("the complexity model requires one input and one output")
+        text_features = model_metadata.custom_metadata_map.get(TEXT_FEATURES_KEY)
+        self._vectorizer = (
+            TextVectorizer.from_metadata(
+                TextFeaturesMetadata.model_validate_json(text_features)
+            )
+            if text_features is not None
+            else None
+        )
+        width = (
+            self._vectorizer.width if self._vectorizer is not None else _FEATURE_COUNT
+        )
         features, score = inputs[0], outputs[0]
         if (
             features.name != "features"
             or features.type != "tensor(float)"
-            or not _single_batch_shape(features.shape, [_FEATURE_COUNT])
+            or not _single_batch_shape(features.shape, [width])
             or score.name != "complexity_score"
             or score.type not in {"tensor(float)", "tensor(double)"}
             or not _single_batch_shape(score.shape, [])
@@ -103,8 +123,22 @@ class _OnnxScorer:
         if options.terminate:
             return None
         try:
+            if self._vectorizer is None:
+                features = _features(request)
+            else:
+                prompt = next(
+                    (
+                        message.content
+                        for message in reversed(request.messages)
+                        if message.role == "user"
+                    ),
+                    None,
+                )
+                if prompt is None:
+                    return None
+                features = self._vectorizer.transform(prompt)
             score: object = self._session.run(
-                ["complexity_score"], {"features": _features(request)}, options
+                ["complexity_score"], {"features": features}, options
             )[0]
             if isinstance(score, np.ndarray) and score.shape == (1,):
                 return float(score.item())

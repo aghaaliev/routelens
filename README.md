@@ -15,9 +15,9 @@ uv run scripts/seed_demo.py
 
 Open [the dashboard](http://localhost:8008/dashboard), enter your gateway API key, and click **Refresh**. The default range shows seven UTC calendar dates. Click a plot marker to inspect its cost, quality, and p95 latency. The seed command can be rerun to refresh the same demo records for the current dates. With multiple gateway tenants configured, select a tenant using `uv run scripts/seed_demo.py --tenant <tenant-id>` and enter that tenant's key.
 
-The demo shows 1,600 completions and 320 paired judgments. The selected tiers cost an estimated $2.37 for provider-served requests, 42.7% below the $4.14 estimate for those same synthetic tokens at Tier 3 rates.
+The demo shows 1,800 completions and 360 paired judgments across four models. Green diamonds mark the three Pareto-optimal tiers. The gray point marks `legacy-general-v1`, which costs more per request, has higher p95 latency, and scores lower on judged quality than `tier-2-balanced`. Across the four models, the estimated provider cost is $3.00, 39.4% below the $4.95 estimate for the same synthetic tokens at Tier 3 rates.
 
-![RouteLens dashboard in Chromium showing the seeded three-tier Pareto frontier and per-model latency, cost, and quality](docs/assets/dashboard-preview.png)
+![RouteLens dashboard in Chromium showing three green Pareto-optimal diamonds and the gray dominated legacy model](docs/assets/dashboard-preview.png)
 
 ## Architecture
 
@@ -63,7 +63,7 @@ The request writer persists telemetry directly to PostgreSQL. Sampled completion
 ## Connect live providers
 
 - Configure `ROUTELENS_PRIMARY_BASE_URL` (including the version path), `ROUTELENS_PRIMARY_API_KEY`, and `ROUTELENS_PRIMARY_TIER_3_MODEL`. Set the corresponding Tier 1 and Tier 2 model names to route across distinct models. Unset model names inherit Tier 3. To use a distinct fallback provider, configure the corresponding `ROUTELENS_FALLBACK_*` settings.
-- Set `ROUTELENS_ROUTER_MODEL_PATH` to a versioned ONNX artifact. Redis supports exact caching. Semantic reuse also needs Qdrant and an ONNX embedding artifact at `ROUTELENS_EMBEDDING_MODEL_PATH`. Mount artifacts in the gateway container when using Compose. [ONNX tensor interfaces](docs/SPEC.md#routing-caching-and-shadow-evaluation)
+- The gateway ships with a trained ONNX complexity router. To override it, set `ROUTELENS_ROUTER_MODEL_PATH` to a compatible artifact. Redis supports exact caching. Semantic reuse also needs Qdrant and an ONNX embedding artifact at `ROUTELENS_EMBEDDING_MODEL_PATH`. Mount custom artifacts in the gateway container when using Compose. [ONNX tensor interfaces](docs/SPEC.md#routing-caching-and-shadow-evaluation)
 - Set `ROUTELENS_PRICING_FILE` to a mounted JSON pricing table keyed by provider and concrete model. Rates are USD per million tokens. The gateway stores the rate revision with each request.
 
   ```json
@@ -93,14 +93,34 @@ uv run pytest -v
 
 For the PostgreSQL and Redis integration tests, set `ROUTELENS_TEST_POSTGRES_URL` to a disposable `postgresql+asyncpg://` database URL whose role can create and drop schemas, and set `ROUTELENS_TEST_REDIS_URL` to a test Redis URL. Install Chromium with `uv run playwright install chromium` or set `ROUTELENS_TEST_CHROMIUM_EXECUTABLE` to an installed Chromium binary.
 
+### Reproduce router training
+
+The classifier uses word and character n-grams and structural features from the latest user prompt. The dataset contains 621 labeled English prompts, with 405 for training, 108 for validation, and 108 for testing. Each split has equal tier counts, and all prompts from a scenario stay in one split. Training fits the vocabulary and weights, validation selects regularization, and the held-out test scores the exported model through the gateway's ONNX Runtime router.
+
+Once the locked dependencies are installed or cached, training and evaluation run offline from the repository root.
+
+```bash
+uv run --offline --locked python -m ml_router.train
+```
+
+The command writes the ONNX model and vocabulary metadata to `ml_router/artifacts/` and saves the accuracy, macro-F1, per-tier metrics, and confusion matrix in [`ml_router/eval_metrics.json`](ml_router/eval_metrics.json).
+
+### Measure local overhead
+
 With Redis and Qdrant running, measure local router, cache, and streaming latency using the mocked upstream.
 
 ```bash
 uv run --locked benchmarks/run_overhead_bench.py
 ```
 
+| Router | Held-out accuracy | Macro-F1 | CPU p50 (ms) | CPU p95 (ms) | CPU p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trained ONNX complexity classifier | 83.33% (90/108) | 0.833326 | 0.183 | 0.274 | 0.384 |
+
+Router latency includes feature extraction, worker dispatch, inference, and the tier decision. The CPU run used 1,000 measured iterations after 100 warm-ups. [Measurement setup and full results](docs/BENCHMARK_REPORT.md)
+
 | Documentation | Contents |
 | --- | --- |
 | [Specification](docs/SPEC.md) | API contracts, ONNX interfaces, timeout budgets, and telemetry semantics |
 | [Roadmap](docs/ROADMAP.md) | Six completed milestones and their acceptance tests |
-| [Benchmark report](docs/BENCHMARK_REPORT.md) | Reproduction command, measurement boundaries, and local p50/p95/p99 timings |
+| [Benchmark report](docs/BENCHMARK_REPORT.md) | Held-out router metrics, reproduction commands, and local p50/p95/p99 timings |

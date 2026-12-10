@@ -2,12 +2,15 @@
 
 import argparse
 import asyncio
+import json
 import math
 import platform
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from importlib.metadata import version
+from itertools import cycle, islice
 from pathlib import Path
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
@@ -34,7 +37,7 @@ from gateway.app.contracts import (
 )
 from gateway.app.deadlines import Deadline
 from gateway.app.embedding import OnnxEmbedder
-from gateway.app.router import ComplexityRouter
+from gateway.app.router import DEFAULT_ROUTER_ARTIFACT, ComplexityRouter
 from gateway.app.settings import Settings
 from gateway.app.telemetry import RequestTelemetry
 from gateway.tests.benchmark_upstream import (
@@ -51,42 +54,11 @@ HIT = "please describe Alice in 10 words"
 MISS = "describe Alice in 11 words"
 STREAM_PROMPT = "Summarize the benchmark workload."
 CHAT_PATH = "/v1/chat/completions"
+ML_ROUTER = Path(__file__).resolve().parents[1] / "ml_router"
 
 
-def _save_graph(
-    graph: onnx.GraphProto, path: Path, *, text_input: bool = False
-) -> None:
-    opsets = [helper.make_opsetid("", 13)]
-    if text_input:
-        opsets.append(helper.make_opsetid("ai.onnx.ml", 2))
-    model = helper.make_model(
-        graph, ir_version=8, model_version=1, opset_imports=opsets
-    )
-    onnx.checker.check_model(model)
-    onnx.save(model, path)
-
-
-def _write_artifacts(router_path: Path, embedding_path: Path) -> None:
-    router_graph = helper.make_graph(
-        [
-            helper.make_node("MatMul", ["features", "weights"], ["logit"]),
-            helper.make_node("Sigmoid", ["logit"], ["score"]),
-            helper.make_node("Squeeze", ["score", "axis"], ["complexity_score"]),
-        ],
-        "benchmark-router",
-        [helper.make_tensor_value_info("features", TensorProto.FLOAT, [1, 8])],
-        [helper.make_tensor_value_info("complexity_score", TensorProto.FLOAT, [1])],
-        initializer=[
-            helper.make_tensor(
-                "weights",
-                TensorProto.FLOAT,
-                [8, 1],
-                [0.1, 0.1, 0.005, 0.005, 0.1, 0.1, 0.005, 0.0001],
-            ),
-            helper.make_tensor("axis", TensorProto.INT64, [1], [1]),
-        ],
-    )
-    embedding_graph = helper.make_graph(
+def _write_embedding_fixture(path: Path) -> None:
+    graph = helper.make_graph(
         [
             helper.make_node(
                 "CategoryMapper",
@@ -106,8 +78,17 @@ def _write_artifacts(router_path: Path, embedding_path: Path) -> None:
             helper.make_tensor("vectors", TensorProto.FLOAT, [2, 2], [1, 0, 0, 1])
         ],
     )
-    _save_graph(router_graph, router_path)
-    _save_graph(embedding_graph, embedding_path, text_input=True)
+    model = helper.make_model(
+        graph,
+        ir_version=8,
+        model_version=1,
+        opset_imports=[
+            helper.make_opsetid("", 13),
+            helper.make_opsetid("ai.onnx.ml", 2),
+        ],
+    )
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
 
 
 def _request(text: str, *, stream: bool = False) -> ChatCompletionRequest:
@@ -140,18 +121,45 @@ class RunPlan:
         return self.samples + self.warmup
 
 
-async def _measure_router(path: Path, plan: RunPlan) -> list[float]:
+@dataclass(frozen=True, slots=True)
+class RouterEvaluation:
+    requests: tuple[ChatCompletionRequest, ...]
+    accuracy: float
+    macro_f1: float
+    artifact_sha256: str
+
+
+def _read_router_evaluation() -> RouterEvaluation:
+    metrics = json.loads((ML_ROUTER / "eval_metrics.json").read_text(encoding="utf-8"))
+    dataset = (ML_ROUTER / "dataset.jsonl").read_bytes()
+    if sha256(dataset).hexdigest() != metrics["dataset_sha256"]:
+        raise RuntimeError("benchmark dataset does not match the router evaluation")
+    rows = map(json.loads, dataset.splitlines())
+    requests = tuple(_request(row["prompt"]) for row in rows if row["split"] == "test")
+    if not requests:
+        raise RuntimeError("benchmark dataset has no held-out router prompts")
+    return RouterEvaluation(
+        requests, metrics["accuracy"], metrics["macro_f1"], metrics["artifact_sha256"]
+    )
+
+
+async def _measure_router(
+    path: Path, plan: RunPlan, evaluation: RouterEvaluation
+) -> list[float]:
     router = await ComplexityRouter.load(path)
-    request = _request(STREAM_PROMPT)
-    samples = []
+    samples: list[float] = []
     try:
-        for _ in range(plan.iterations):
+        if router.artifact_digest != evaluation.artifact_sha256:
+            raise RuntimeError(
+                "benchmark router artifact does not match the evaluation"
+            )
+        for request in islice(cycle(evaluation.requests), plan.iterations):
             start = perf_counter_ns()
             decision = await router.route(request)
             samples.append(_elapsed_ms(start, perf_counter_ns()))
-            if decision.reason != "onnx_score" or decision.selected_tier != "tier_2":
+            if decision.reason != "onnx_score":
                 raise RuntimeError(
-                    f"benchmark router did not select Tier 2: {decision}"
+                    f"benchmark router returned a degraded decision: {decision}"
                 )
     finally:
         router.close()
@@ -339,18 +347,18 @@ def _cpu() -> str:
 
 
 async def _run(plan: RunPlan) -> str:
+    evaluation = _read_router_evaluation()
+    router_path = DEFAULT_ROUTER_ARTIFACT
     with TemporaryDirectory(prefix="routelens-overhead-") as temporary:
-        router_path = Path(temporary) / "router.onnx"
         embedding_path = Path(temporary) / "embedding.onnx"
-        _write_artifacts(router_path, embedding_path)
-        router = await _measure_router(router_path, plan)
+        _write_embedding_fixture(embedding_path)
+        router = await _measure_router(router_path, plan, evaluation)
         hit, miss, redis_version, qdrant_version = await _measure_cache(
             embedding_path, plan
         )
         first, forwarding, request_done = await _measure_stream(router_path, plan)
 
     metrics = {
-        "ONNX router inference": router,
         "Semantic cache hit": hit,
         "Semantic cache miss (guard rejection)": miss,
         "SSE first-content forwarding": first,
@@ -369,10 +377,17 @@ Redis {redis_version}, and Qdrant {qdrant_version}.
 
 ## Results
 
-Each row uses {plan.samples:,} samples after {plan.warmup:,} warm-up iterations of the same
-operation. The benchmark runs one request at a time, measures wall time with
+Each latency row uses {plan.samples:,} samples after {plan.warmup:,} warm-up iterations.
+The benchmark runs one request at a time, measures wall time with
 `perf_counter_ns`, and uses nearest-rank percentiles. Model loading, cache seeding,
 and setup are outside the measured intervals.
+
+| Router | Test prompts | Accuracy | Macro-F1 | CPU p50 (ms) | CPU p95 (ms) | CPU p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trained ONNX complexity classifier | {len(evaluation.requests)} | {evaluation.accuracy:.6f} | {evaluation.macro_f1:.6f} | {_percentiles(router)} |
+
+The held-out evaluation and latency measurements use the checked-in router artifact with
+SHA-256 `{evaluation.artifact_sha256}`. [Per-tier metrics and confusion matrix](../ml_router/eval_metrics.json)
 
 | Operation | p50 (ms) | p95 (ms) | p99 (ms) |
 | --- | ---: | ---: | ---: |
@@ -394,9 +409,10 @@ The script needs no provider API keys or PostgreSQL connection.
 ## Measurement boundaries
 
 - **ONNX router inference** times `ComplexityRouter.route` with the CPU execution provider.
-  It includes worker dispatch, feature extraction, native inference, and the routing decision.
+  The benchmark cycles through the held-out prompts in dataset order. The measurement includes
+  worker dispatch, feature extraction, native inference, and the routing decision.
 - **Semantic cache hit and miss** time `CompletionCache.lookup` against live Redis and Qdrant.
-  Both requests differ from the indexed prompt and use real ONNX embeddings and cosine search.
+  Both requests differ from the indexed prompt and use ONNX embeddings and cosine search.
   The paraphrase passes the guard and reads the Redis payload. Changing `10 words` to `11 words`
   triggers a miss on the same candidate. The benchmark checks the observed similarity and guard
   outcome on every lookup. Cache writes and subsequent provider work are outside these rows.
@@ -409,11 +425,17 @@ The script needs no provider API keys or PostgreSQL connection.
   ASGI boundary. It also covers gateway authentication, validation, real ONNX routing, breaker
   admission, provider request setup, and the latency of the RESPX fixture itself.
 
-The ONNX graphs are small synthetic benchmark fixtures. The upstream SSE body is fixed and has
-no artificial delay. The gateway and clients run in-process for the streaming measurements,
-with telemetry drained to an in-memory store and shadow evaluation disabled. These timings
-exclude provider inference and network latency, downstream socket and client backpressure,
-and persistent telemetry. A larger model artifact, index, or concurrent workload can change the distributions.
+The cache benchmark uses a small synthetic ONNX embedding fixture. The upstream SSE body is fixed
+and has no artificial delay. The gateway and clients run in-process for the streaming measurements,
+with telemetry drained to an in-memory store and shadow evaluation disabled. These timings exclude
+provider inference and network latency, downstream socket and client backpressure, and persistent
+telemetry. Model size, index size, and concurrent workloads can change the distributions.
+
+## Pareto dashboard demo
+
+The seeded dashboard shows four models. The three serving tiers are Pareto-optimal and
+`legacy-general-v1` is Dominated, with higher cost, higher p95 latency, and lower mean judge
+quality than `tier-2-balanced`. [Dashboard screenshot](assets/dashboard-preview.png)
 """
 
 

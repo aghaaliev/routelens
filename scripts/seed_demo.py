@@ -86,7 +86,22 @@ HEAVY = ModelProfile(
     tokens_per_second=56,
     quality=10.30,
 )
-MODELS = (FAST, MID, HEAVY)
+LEGACY = ModelProfile(
+    name="legacy-general-v1",
+    tier="tier_2",
+    completions=200,
+    judgments=40,
+    cache_rate=0.04,
+    complexity=(0.33, 0.66),
+    prompt_tokens=690,
+    output_tokens=205,
+    ttft_ms=590,
+    tokens_per_second=72,
+    quality=7.55,
+)
+ROUTED_MODELS = {profile.tier: profile for profile in (FAST, MID, HEAVY)}
+# Preserve the three original request ID groups. The retired Tier 2 model gets its own.
+DEMO_MODELS = {**ROUTED_MODELS, LEGACY.name: LEGACY}
 
 DEMO_RATES = {
     FAST.name: ModelRates.model_validate(
@@ -97,6 +112,9 @@ DEMO_RATES = {
     ),
     HEAVY.name: ModelRates.model_validate(
         {"prompt_usd_per_million": "2.50", "completion_usd_per_million": "10.00"}
+    ),
+    LEGACY.name: ModelRates.model_validate(
+        {"prompt_usd_per_million": "2.20", "completion_usd_per_million": "6.90"}
     ),
 }
 PRICING = PricingTable(
@@ -179,7 +197,8 @@ def request_record(
 def pairwise_record(
     rng: Random, primary: ModelProfile, request: RequestTelemetry
 ) -> ShadowEvalRecord:
-    shadow = rng.choice([profile for profile in MODELS if profile != primary])
+    # Use the active tiers as shadow candidates to retain the original judgment samples.
+    shadow = rng.choice([profile for profile in ROUTED_MODELS.values() if profile != primary])
     assert request.prompt_tokens is not None and request.completion_tokens is not None
     assert request.estimated_cost_usd is not None and request.router_score is not None
     shadow_output = max(
@@ -235,13 +254,13 @@ def demo_rows(
     requests: list[RequestTelemetry] = []
     pairs: dict[str, ShadowEvalRecord] = {}
 
-    for profile in MODELS:
+    for model_key, profile in DEMO_MODELS.items():
         successful: list[RequestTelemetry] = []
         for day, percent in enumerate(DAILY_TRAFFIC_PERCENT):
             day_start = start + timedelta(days=day)
             day_length = min(timedelta(days=1), end - day_start)
             for index in range(profile.completions * percent // 100):
-                request_id = f"{namespace}:{profile.tier}:{day}:{index}"
+                request_id = f"{namespace}:{model_key}:{day}:{index}"
                 completed_at = day_start + day_length * rng.betavariate(3.4, 2.1)
                 successful.append(
                     request_record(
@@ -255,7 +274,7 @@ def demo_rows(
             pairs[request.request_id] = pairwise_record(rng, profile, request)
 
         for index in range(profile.completions // 50):
-            request_id = f"{namespace}:{profile.tier}:failed:{index}"
+            request_id = f"{namespace}:{model_key}:failed:{index}"
             outcome: RequestOutcome = (
                 "client_disconnected" if index % 3 == 0 else "error"
             )
