@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pareto analytics · RouteLens</title>
+  <link rel="stylesheet" href="dashboard/analytics.css">
+  <script src="dashboard/analytics.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="container brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      RouteLens
+    </div>
+  </header>
+
+  <main class="container">
+    <section aria-labelledby="page-title" class="introduction">
+      <h1 id="page-title">Pareto analytics</h1>
+      <p>Compare the cost, quality, and latency of completed model requests.</p>
+    </section>
+
+    <form id="filters" class="panel" aria-label="Analytics filters">
+      <div class="filter-fields">
+        <label for="gateway-key">
+          Gateway API key
+          <input id="gateway-key" type="password" placeholder="Enter gateway API key"
+                 autocomplete="off" required>
+        </label>
+        <label for="start-date">
+          Start date (UTC)
+          <input id="start-date" type="date" min="0001-01-01" max="9999-12-31"
+                 aria-describedby="range-hint" required>
+        </label>
+        <label for="end-date">
+          End date (UTC)
+          <input id="end-date" type="date" min="0001-01-01" max="9999-12-31"
+                 aria-describedby="range-hint" required>
+        </label>
+        <button class="refresh" type="submit">Refresh</button>
+      </div>
+      <p id="range-hint" class="muted">Both dates use midnight UTC. The start date is included and the end date is excluded.</p>
+    </form>
+
+    <section id="message" class="panel message" role="status">
+      <h2 id="message-title">Enter a gateway API key</h2>
+      <p id="message-detail">Select a date range and refresh to view model metrics.</p>
+    </section>
+
+    <section id="results" aria-label="Analytics results" hidden>
+      <p id="applied-range" class="range"></p>
+
+      <dl class="summary">
+        <div class="panel">
+          <dt>Models</dt>
+          <dd id="model-count"></dd>
+        </div>
+        <div class="panel summary-frontier">
+          <dt>Pareto-optimal models</dt>
+          <dd id="frontier-count"></dd>
+        </div>
+        <div class="panel">
+          <dt>Completed requests</dt>
+          <dd id="completion-count"></dd>
+        </div>
+      </dl>
+
+      <section id="chart" class="panel chart" aria-labelledby="chart-title" hidden>
+        <div class="chart-header">
+          <h2 id="chart-title">Cost and quality</h2>
+          <ul class="legend" aria-label="Pareto status legend">
+            <li><span class="legend-mark optimal" aria-hidden="true"></span>Pareto-optimal</li>
+            <li><span class="legend-mark" aria-hidden="true"></span>Dominated</li>
+          </ul>
+        </div>
+        <div id="chart-content">
+          <div class="chart-label quality-label" aria-hidden="true">Mean quality (/10)</div>
+          <div class="chart-grid">
+            <div class="quality-axis chart-ticks" aria-hidden="true">
+              <span>10</span><span>7.5</span><span>5</span><span>2.5</span><span>0</span>
+            </div>
+            <div id="plot" class="plot" role="group" aria-label="Models plotted by mean cost and mean quality"></div>
+            <div id="cost-ticks" class="cost-axis chart-ticks" aria-hidden="true"></div>
+          </div>
+          <p class="chart-label cost-label" aria-hidden="true">Mean cost (USD)</p>
+          <p id="point-detail" class="point-detail muted" aria-live="polite"></p>
+        </div>
+        <p id="chart-empty" class="muted" hidden>No models have both pricing and quality measurements.</p>
+      </section>
+
+      <section id="model-metrics" class="panel table-panel" hidden>
+        <div class="table-scroll">
+          <table>
+            <caption>Model metrics</caption>
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col">Pareto status</th>
+                <th scope="col">p95 latency (ms)</th>
+                <th scope="col">Mean cost (USD)</th>
+                <th scope="col">Mean quality (/10)</th>
+                <th scope="col">Completed</th>
+                <th scope="col">Priced</th>
+                <th scope="col">Judged</th>
+              </tr>
+            </thead>
+            <tbody id="model-rows"></tbody>
+          </table>
+        </div>
+        <p class="table-note muted">A dash means the measurement is unavailable.</p>
+      </section>
+
+      <section id="empty-range" class="panel message" role="status" hidden>
+        <h2>No completed requests in this date range.</h2>
+        <p>Choose another UTC date range and refresh.</p>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

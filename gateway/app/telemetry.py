@@ -15,11 +15,14 @@ from sqlalchemy import (
     Column,
     DateTime,
     Double,
+    Index,
     MetaData,
     Numeric,
     Table,
     Text,
+    and_,
     inspect,
+    literal_column,
     text,
 )
 from sqlalchemy.dialects.postgresql import insert
@@ -84,6 +87,18 @@ REQUEST_TELEMETRY = Table(
     Column("estimated_cost_usd", Numeric),
     Column("fallback_triggered", Boolean, nullable=False),
     Column("pricing_revision", Text),
+)
+# Keep the predicate identical in the index and the analytics query. A constant
+# outcome lets PostgreSQL use the partial index even with generic prepared plans.
+SERVED_COMPLETION = and_(
+    REQUEST_TELEMETRY.c.outcome == literal_column("'success'"),
+    REQUEST_TELEMETRY.c.model.is_not(None),
+)
+Index(
+    "ix_request_telemetry_analytics_window",
+    REQUEST_TELEMETRY.c.tenant_id,
+    REQUEST_TELEMETRY.c.completed_at,
+    postgresql_where=SERVED_COMPLETION,
 )
 
 

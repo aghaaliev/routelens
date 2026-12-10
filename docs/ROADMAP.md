@@ -73,6 +73,8 @@ uv run pytest -v gateway/tests/test_shadow_enqueue.py gateway/tests/test_pairwis
 
 ## 6. Pareto analytics API and dashboard
 
+**Complete.**
+
 - `GET /v1/analytics/pareto` reads persisted telemetry and matched shadow records for the authenticated tenant and filters on `completed_at` in the requested UTC half-open interval `[start, end)`. For each served model, verify nearest-rank p95 total latency over successfully completed requests, mean estimated USD cost over their priced subset, and mean primary score over their judged subset. Return the completed, priced, and judged counts. An empty priced or judged subset yields null for its mean and excludes the model from the frontier.
 - A model is dominated when another with all three measurements is no worse on cost, quality, and latency and is strictly better on at least one. Seed known dominated and non-dominated models, identical points, a model without judgments, a model without pricing, a second tenant, and interval-boundary rows. Assert frontier membership, counts, and stable ordering.
 - A browser-driven pytest test seeds the same records and loads the dashboard against the real analytics API. Changing the date range refreshes the model counts and frontier. Verify that a range with no records shows an empty state and that the displayed cost, quality, and latency match the API response.

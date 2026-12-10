@@ -52,3 +52,22 @@ million tokens.
   }
 }
 ```
+
+## Pareto analytics
+
+Open `/dashboard` on the running gateway, enter your gateway API key, and
+select a UTC date range. Each date represents midnight UTC. The start date is
+included and the end date is excluded.
+
+`GET /v1/analytics/pareto` accepts the same bearer key as chat completions and
+requires `start` and `end` timestamps with explicit UTC offsets. It returns
+the UTC interval, a `models` array with per-model metrics and sample counts,
+and a `frontier` array of model IDs. Both arrays are ordered by model ID. Cost
+means are decimal strings in USD. Missing cost or quality means are `null`.
+
+To run the analytics acceptance tests, set `ROUTELENS_TEST_POSTGRES_URL` to a
+`postgresql+asyncpg://` test database URL. The test role needs permission to
+create and drop isolated schemas. Install Chromium with
+`uv run playwright install chromium` or set `ROUTELENS_TEST_CHROMIUM_EXECUTABLE`
+to the path to an installed Chromium executable. Run the three analytics tests
+listed in the [roadmap](docs/ROADMAP.md#6-pareto-analytics-api-and-dashboard).

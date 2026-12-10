@@ -13,10 +13,13 @@ from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from starlette.responses import JSONResponse, Response
 
+from .analytics import PostgresAnalyticsStore
+from .analytics import router as analytics_router
 from .cache import CompletionCache
 from .chat import ChatResponse, ChatService, ProviderCandidate
 from .circuit_breaker import CircuitBreaker
 from .contracts import APIError, APIErrorEnvelope, BreakerSettings
+from .dashboard import router as dashboard_router
 from .embedding import OnnxEmbedder
 from .pricing import PricingTable
 from .provider import OpenAIProvider
@@ -115,11 +118,19 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         config = settings if settings is not None else Settings()
         async with AsyncExitStack() as stack:
+            authenticator = TenantAuthenticator(config.tenant_credentials())
+            application.state.tenant_authenticator = authenticator
+            stack.callback(setattr, application.state, "tenant_authenticator", None)
             store = telemetry_store
-            if store is None and (url := config.postgres_url()) is not None:
-                postgres_store = PostgresTelemetryStore(url)
-                stack.push_async_callback(postgres_store.close)
-                store = postgres_store
+            if (url := config.postgres_url()) is not None:
+                analytics_store = PostgresAnalyticsStore(url)
+                stack.push_async_callback(analytics_store.close)
+                application.state.analytics_store = analytics_store
+                stack.callback(setattr, application.state, "analytics_store", None)
+                if store is None:
+                    postgres_store = PostgresTelemetryStore(url)
+                    stack.push_async_callback(postgres_store.close)
+                    store = postgres_store
 
             if store is None:
                 yield
@@ -190,7 +201,7 @@ def create_app(
             application.state.telemetry = handoff
             application.state.chat_service = ChatService(
                 settings=config,
-                authenticator=TenantAuthenticator(config.tenant_credentials()),
+                authenticator=authenticator,
                 candidates=tuple(candidates),
                 router=router,
                 telemetry=handoff,
@@ -206,6 +217,10 @@ def create_app(
 
     application = FastAPI(title="RouteLens", lifespan=lifespan)
     application.state.chat_service = None
+    application.state.tenant_authenticator = None
+    application.state.analytics_store = None
+    application.include_router(analytics_router)
+    application.include_router(dashboard_router)
 
     @application.get("/healthz")
     async def healthz() -> dict[str, str]:

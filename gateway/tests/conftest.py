@@ -3,6 +3,15 @@ from pydantic import HttpUrl, SecretStr
 
 from gateway.app.settings import Settings
 from gateway.app.telemetry import RequestTelemetry
+from gateway.tests.analytics_fixtures import (
+    analytics_client as analytics_client,
+)
+from gateway.tests.analytics_fixtures import (
+    analytics_database as analytics_database,
+)
+from gateway.tests.analytics_fixtures import (
+    unseeded_analytics_database as unseeded_analytics_database,
+)
 
 
 class MemoryTelemetryStore:

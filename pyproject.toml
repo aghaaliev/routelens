@@ -25,6 +25,7 @@ dependencies = [
 dev = [
     "mypy>=1.14,<3",
     "onnx>=1.17,<2",
+    "playwright>=1.51,<2",
     "pytest>=8.3,<10",
     "pytest-asyncio>=0.25,<2",
     "respx>=0.22,<1",
