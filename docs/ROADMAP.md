@@ -1,6 +1,6 @@
 # RouteLens roadmap
 
-Milestone 1 is Phase 0. Milestones 2 through 6 define future work and build on each preceding milestone. Protocol and deadline behavior follows the [architecture specification](SPEC.md).
+Milestone 1 is Phase 0. Each subsequent milestone builds on the preceding milestone. Protocol and deadline behavior follows the [architecture specification](SPEC.md).
 
 Each milestone passes when its listed test command and the three repository checks below exit successfully. Use an injected monotonic clock and controlled async producers for timeout and streaming tests. Mock external LLM providers and judges with `respx` inside `gateway/tests/`. Integration fixtures use isolated database schemas, Redis stream and consumer group names, and Qdrant collections, with cleanup after the run.
 
@@ -24,6 +24,8 @@ uv run pytest -v gateway/tests/test_scaffold.py
 ```
 
 ## 2. OpenAI-compatible gateway and request telemetry
+
+**Complete.**
 
 - A valid single-choice text request returns a normalized `chat.completion` document from a configured upstream. Function calls and tool results round-trip with their IDs. Invalid roles, unsupported request fields, and invalid tool references return the specified OpenAI error object before any upstream call.
 - Streaming starts with the assistant-role chunk. A gated provider fixture proves the first SSE event reaches the client while later provider output is still blocked. Subsequent deltas preserve text and tool-call order, the finish event has an empty delta, and the optional usage-only event has `choices: []` before one `[DONE]` terminator. A post-commit error emits the specified SSE error and closes the stream without a success terminator. Client disconnect cancels the upstream iterator.
