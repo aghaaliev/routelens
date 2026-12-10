@@ -1,12 +1,23 @@
-"""Configuration for gateway authentication, the upstream and telemetry."""
+"""Configuration for gateway authentication, routing, providers and telemetry."""
 
+from dataclasses import dataclass
 from hmac import compare_digest
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, HttpUrl, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
+
+from .contracts import Nonempty, PositiveInt, Tier
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamSettings:
+    name: Literal["primary", "fallback"]
+    base_url: str
+    api_key: SecretStr
+    models: dict[Tier, str]
 
 
 class Settings(BaseSettings):
@@ -22,7 +33,15 @@ class Settings(BaseSettings):
     gateway_api_keys: dict[str, SecretStr] = Field(default_factory=dict)
     primary_base_url: HttpUrl | None = None
     primary_api_key: SecretStr | None = None
-    primary_tier_3_model: str | None = None
+    primary_tier_1_model: Nonempty | None = None
+    primary_tier_2_model: Nonempty | None = None
+    primary_tier_3_model: Nonempty | None = None
+    fallback_base_url: HttpUrl | None = None
+    fallback_api_key: SecretStr | None = None
+    fallback_tier_1_model: Nonempty | None = None
+    fallback_tier_2_model: Nonempty | None = None
+    fallback_tier_3_model: Nonempty | None = None
+    router_model_path: Path | None = None
     pricing_file: Path | None = None
 
     postgres_user: Annotated[str, Field(validation_alias="POSTGRES_USER")] = "routelens"
@@ -41,6 +60,9 @@ class Settings(BaseSettings):
     provider_response_timeout_ms: Annotated[int, Field(gt=0)] = 12_000
     provider_first_chunk_timeout_ms: Annotated[int, Field(gt=0)] = 8_000
     provider_stream_idle_timeout_ms: Annotated[int, Field(gt=0)] = 15_000
+    router_timeout_ms: PositiveInt = 20
+    breaker_failure_threshold: PositiveInt = 3
+    breaker_cooldown_ms: PositiveInt = 30_000
 
     @model_validator(mode="after")
     def validate_configuration(self) -> Self:
@@ -57,31 +79,41 @@ class Settings(BaseSettings):
         if len(keys) != len(credentials):
             raise ValueError("gateway credentials must be unique across tenants")
 
-        upstream = (
-            self.primary_base_url,
-            self.primary_api_key,
-            self.primary_tier_3_model,
-        )
-        if any(value is not None for value in upstream) and not all(upstream):
-            raise ValueError(
-                "configure the primary base URL, API key and model together"
-            )
-        if self.primary_base_url is not None and any(
-            (
-                self.primary_base_url.username,
-                self.primary_base_url.password,
-                self.primary_base_url.query,
-                self.primary_base_url.fragment,
-            )
-        ):
-            raise ValueError(
-                "primary base URL cannot contain user info, a query or a fragment"
-            )
+        self.upstreams()
         if self.first_chunk_timeout_ms > self.stream_timeout_ms:
             raise ValueError(
                 "first chunk budget must fit within the total stream budget"
             )
         return self
+
+    def upstreams(self) -> tuple[UpstreamSettings, ...]:
+        primary = _upstream(
+            "primary",
+            self.primary_base_url,
+            self.primary_api_key,
+            self.primary_tier_1_model,
+            self.primary_tier_2_model,
+            self.primary_tier_3_model,
+        )
+        fallback = _upstream(
+            "fallback",
+            self.fallback_base_url,
+            self.fallback_api_key,
+            self.fallback_tier_1_model,
+            self.fallback_tier_2_model,
+            self.fallback_tier_3_model,
+        )
+        if (
+            primary is not None
+            and fallback is not None
+            and primary.base_url == fallback.base_url
+        ):
+            raise ValueError(
+                "primary and fallback must use distinct upstream base URLs"
+            )
+        return tuple(
+            upstream for upstream in (primary, fallback) if upstream is not None
+        )
 
     def tenant_credentials(self) -> dict[str, SecretStr]:
         if self.gateway_api_key is not None:
@@ -99,6 +131,41 @@ class Settings(BaseSettings):
             port=self.postgres_port,
             database=self.postgres_db,
         )
+
+
+def _upstream(
+    name: Literal["primary", "fallback"],
+    base_url: HttpUrl | None,
+    api_key: SecretStr | None,
+    tier_1: str | None,
+    tier_2: str | None,
+    tier_3: str | None,
+) -> UpstreamSettings | None:
+    if all(value is None for value in (base_url, api_key, tier_1, tier_2, tier_3)):
+        return None
+    if (
+        base_url is None
+        or api_key is None
+        or not api_key.get_secret_value()
+        or not tier_3
+    ):
+        raise ValueError(
+            f"configure the {name} base URL, API key and Tier 3 model together"
+        )
+    if any((base_url.username, base_url.password, base_url.query, base_url.fragment)):
+        raise ValueError(
+            f"{name} base URL cannot contain user info, a query or a fragment"
+        )
+    return UpstreamSettings(
+        name=name,
+        base_url=str(base_url).rstrip("/"),
+        api_key=api_key,
+        models={
+            "tier_1": tier_1 or tier_3,
+            "tier_2": tier_2 or tier_3,
+            "tier_3": tier_3,
+        },
+    )
 
 
 class TenantAuthenticator:

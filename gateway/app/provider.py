@@ -32,6 +32,8 @@ from gateway.app.contracts import (
     ToolName,
 )
 
+from .deadlines import Deadline
+
 
 class ProviderError(Exception):
     """A provider failure with a safe client-facing message."""
@@ -41,11 +43,14 @@ class ProviderError(Exception):
         status_code: int = 502,
         code: ErrorCode = "provider_error",
         message: str = "The upstream provider returned an error.",
+        *,
+        qualifying: bool = True,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.qualifying = qualifying
 
 
 class ChatProvider(Protocol):
@@ -56,11 +61,21 @@ class ChatProvider(Protocol):
     def model(self) -> str: ...
 
     async def complete(
-        self, request: ChatCompletionRequest, *, completion_id: str, created: int
+        self,
+        request: ChatCompletionRequest,
+        *,
+        completion_id: str,
+        created: int,
+        connect: Deadline,
     ) -> ChatCompletionResponse: ...
 
     def stream(
-        self, request: ChatCompletionRequest, *, completion_id: str, created: int
+        self,
+        request: ChatCompletionRequest,
+        *,
+        completion_id: str,
+        created: int,
+        connect: Deadline,
     ) -> AsyncGenerator[ChatCompletionChunk, None]: ...
 
 
@@ -345,15 +360,18 @@ def _check_status(response: httpx.Response) -> None:
         return
     if status in (400, 404, 422):
         raise ProviderError(
-            400, "provider_rejected_request", "The upstream rejected the request."
+            400,
+            "provider_rejected_request",
+            "The upstream rejected the request.",
+            qualifying=False,
         )
     if status == 408:
         raise ProviderError(504, "provider_timeout", "The upstream provider timed out.")
-    if status == 429 or status >= 500:
+    if status == 429 or 500 <= status < 600:
         raise ProviderError(
             503, "provider_unavailable", "The upstream provider is unavailable."
         )
-    raise ProviderError()
+    raise ProviderError(qualifying=False)
 
 
 class OpenAIProvider:
@@ -374,33 +392,67 @@ class OpenAIProvider:
 
     @asynccontextmanager
     async def _send(
-        self, request: ChatCompletionRequest, *, accept: str
+        self, request: ChatCompletionRequest, *, accept: str, connect: Deadline
     ) -> AsyncIterator[httpx.Response]:
         try:
+            connect_seconds = connect.remaining()
             upstream = self._client.build_request(
                 "POST",
                 self._endpoint,
                 headers={"Authorization": f"Bearer {self._api_key}", "Accept": accept},
                 json=_payload(request, self.model),
+                timeout=httpx.Timeout(
+                    None, connect=connect_seconds, pool=connect_seconds
+                ),
             )
-            response = await self._client.send(upstream, stream=True)
+            response = None
             try:
+                async with connect.enforce() as timer:
+
+                    async def trace(event: str, info: dict[str, object]) -> None:
+                        # Request headers start after pool wait and connection setup.
+                        # A proxy's CONNECT headers precede the tunnel and upstream TLS.
+                        if (
+                            event.endswith(".send_request_headers.started")
+                            and getattr(info.get("request"), "method", None)
+                            != b"CONNECT"
+                            and timer.when() is not None
+                        ):
+                            connect.check()
+                            timer.reschedule(None)
+
+                    upstream.extensions["trace"] = trace
+                    response = await self._client.send(upstream, stream=True)
                 _check_status(response)
                 yield response
             finally:
-                with CancelScope(shield=True):
-                    await response.aclose()
-        except httpx.TimeoutException:
+                if response is not None:
+                    with CancelScope(shield=True):
+                        await response.aclose()
+        except httpx.TimeoutException as exc:
             raise ProviderError(
-                504, "provider_timeout", "The upstream provider timed out."
+                504,
+                "provider_timeout",
+                "The upstream provider timed out.",
+                qualifying=(
+                    not isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                    or connect.qualifying
+                ),
             ) from None
         except (httpx.HTTPError, httpx.InvalidURL, ValidationError, UnicodeError):
             raise ProviderError() from None
 
     async def complete(
-        self, request: ChatCompletionRequest, *, completion_id: str, created: int
+        self,
+        request: ChatCompletionRequest,
+        *,
+        completion_id: str,
+        created: int,
+        connect: Deadline,
     ) -> ChatCompletionResponse:
-        async with self._send(request, accept="application/json") as response:
+        async with self._send(
+            request, accept="application/json", connect=connect
+        ) as response:
             payload = _UpstreamCompletion.model_validate_json(await response.aread())
             if payload.error is not None:
                 raise ProviderError()
@@ -415,12 +467,19 @@ class OpenAIProvider:
             )
 
     async def stream(
-        self, request: ChatCompletionRequest, *, completion_id: str, created: int
+        self,
+        request: ChatCompletionRequest,
+        *,
+        completion_id: str,
+        created: int,
+        connect: Deadline,
     ) -> AsyncGenerator[ChatCompletionChunk, None]:
         normalizer = _StreamNormalizer(
             completion_id=completion_id, created=created, model=self.model
         )
-        async with self._send(request, accept="text/event-stream") as response:
+        async with self._send(
+            request, accept="text/event-stream", connect=connect
+        ) as response:
             content_type = (
                 response.headers.get("content-type", "").partition(";")[0].strip()
             )

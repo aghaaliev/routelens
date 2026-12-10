@@ -412,6 +412,21 @@ class ShadowEvalRecord(Contract):
 
 **Router.** A bounded worker pool evaluates the artifact at `ROUTELENS_ROUTER_MODEL_PATH` off the event loop. Complexity scores in `[0, 0.33)`, `[0.33, 0.67)` and `[0.67, 1]` select tiers 1, 2 and 3 respectively. An absent artifact, full queue, invalid score or inference error yields `router_unavailable`. A latency cap breach yields `router_timeout`. Either degradation selects tier 3 with effective score 1 so invalid or delayed inference uses the highest capability tier. The reason distinguishes that policy decision from an ONNX score. Router latency uses the monotonic clock from dispatch through score or fallback selection. Provider failover preserves the selected tier and uses each provider's configured concrete model for it.
 
+Set the artifact's ONNX `model_version` to a positive integer. The CPU session accepts one float32 tensor named `features` of shape `[N, 8]` and reads one float32 or float64 tensor named `complexity_score` of shape `[N]`. The batch dimension can be static at one or dynamic. The gateway supplies one row per evaluation with these columns in order.
+
+1. Number of messages.
+2. Number of user turns.
+3. Total length of message content.
+4. Length of the last user turn's content, or zero without a user turn.
+5. Number of declared tools.
+6. Number of tool calls in message history.
+7. Total length of tool-call arguments in message history.
+8. Requested completion token limit, or zero if omitted.
+
+Lengths count Unicode code points. The model supplies the normalization and scoring for these features.
+
+An upstream must configure its Tier 3 model. Unset Tier 1 and Tier 2 model settings inherit that upstream's Tier 3 model.
+
 **Cache.** The cache runs before routing. Eligible requests are non-streaming plain text with one user turn following optional system or developer messages, an explicit `temperature: 0`, absent or `1` for `top_p`, and no tool configuration or history. The exact cache in Redis uses a canonical request fingerprint scoped by tenant, the optional `user` value and serving policy revision. Semantic lookup uses ONNX embeddings from `ROUTELENS_EMBEDDING_MODEL_PATH` computed off the event loop and cosine search in Qdrant. Filter candidates by tenant, `user` value, policy revision, embedding revision, ordered policy messages, alias, and equal generation settings before applying the similarity cutoff. Use `ROUTELENS_CACHE_SIMILARITY_THRESHOLD` (default `0.95`, inclusive). Inspect in descending similarity, with cache entry ID ascending as the tie-breaker. Reuse the first candidate with a live payload and equal normalized entity and numeric values in the user text. Guard uncertainty is a miss. Only completed responses with `finish_reason="stop"` and text content eligible for reuse are stored, with `ROUTELENS_CACHE_TTL_SECONDS` defaulting to 3600. The configured `ROUTELENS_QDRANT_COLLECTION` holds vector indexes and references to expiring cache payloads.
 
 On a hit, `CacheResult` describes the served candidate. On a miss, it describes the highest-ranked candidate inspected, if any. `similarity` is 1.0 for an exact candidate, the raw cosine similarity for an observed semantic candidate, or `null` when no candidate was inspected. `guard_passed` is true when that candidate passed the guard, which includes exact text equality. A disappeared or invalid cached payload can leave a passed guard with a miss. Cache failure, timeout or uncertainty proceeds to routing. A hit skips routing and provider I/O, generates a fresh response ID and creation time, preserves the served model and choice, and omits API usage. Request telemetry reports zero provider tokens and cost for a hit.
@@ -523,6 +538,7 @@ Reserve a slot in the bounded telemetry handoff before admitting a request. A fu
 | `request_id` | Gateway-generated stable ID used to correlate telemetry and shadow jobs. |
 | `cache_hit` | Boolean, true only when the gateway serves a cached response. |
 | `router_score`, `selected_tier` | Routing decision values, or `null` if no decision was made. |
+| `router_reason`, `router_latency_ms` | Routing decision reason and monotonic latency, or `null` if no decision was made. |
 | `provider`, `model` | Provider and model of the served completion, falling back to the last admitted attempt on upstream failure. A cache hit retains the stored model and has a null provider. Both are null before either is known. |
 | `ttft_ms` | From admission to the first nonempty streamed text, refusal or tool-call name/argument delta. Null when there is no token stream or no such delta. |
 | `total_latency_ms` | Monotonic elapsed time from admission through response completion, error or disconnect. |

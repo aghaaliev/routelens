@@ -154,9 +154,14 @@ def assert_common_record_fields(record: RequestTelemetry) -> None:
     assert record.pricing_revision == "telemetry-test-v1"
     assert record.completed_at.utcoffset() == timedelta(0)
     assert record.cache_hit is False
-    assert record.router_score is None
-    assert record.selected_tier is None
     assert record.fallback_triggered is False
+
+
+def assert_router_degraded(record: RequestTelemetry) -> None:
+    assert record.router_score == 1.0
+    assert record.selected_tier == "tier_3"
+    assert record.router_reason == "router_unavailable"
+    assert record.router_latency_ms is not None and record.router_latency_ms >= 0
 
 
 def assert_priced_attempt(record: RequestTelemetry) -> None:
@@ -167,6 +172,7 @@ def assert_priced_attempt(record: RequestTelemetry) -> None:
     assert record.estimated_cost_usd == Decimal("0.000030")
     assert record.estimated_cost_usd.as_tuple().exponent == -8
     assert_common_record_fields(record)
+    assert_router_degraded(record)
 
 
 @pytest.mark.asyncio
@@ -367,6 +373,10 @@ async def test_rejected_admitted_request_records_zero_provider_usage(
     assert record.ttft_ms is None
     assert record.total_latency_ms >= 0
     assert_common_record_fields(record)
+    assert record.router_score is None
+    assert record.selected_tier is None
+    assert record.router_reason is None
+    assert record.router_latency_ms is None
 
 
 @pytest.mark.asyncio
@@ -426,6 +436,7 @@ async def test_provider_failure_records_attempt_with_unknown_usage(
     assert record.ttft_ms == (pytest.approx(14) if stream else None)
     assert record.total_latency_ms == pytest.approx(14)
     assert_common_record_fields(record)
+    assert_router_degraded(record)
 
 
 @pytest.mark.asyncio
@@ -482,6 +493,7 @@ async def test_disconnect_finalizes_once_and_cancels_provider(
     assert record.ttft_ms == pytest.approx(9)
     assert record.total_latency_ms == pytest.approx(20)
     assert_common_record_fields(record)
+    assert_router_degraded(record)
 
 
 class GatedTelemetryStore:
@@ -554,9 +566,13 @@ async def test_unpersisted_record_saturates_handoff_without_delaying_served_resp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "legacy_schema", [False, True], ids=["new-table", "existing-table"]
+)
 async def test_postgres_persists_idempotently_in_isolated_schema(
     priced_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    legacy_schema: bool,
 ) -> None:
     dsn = os.environ.get("ROUTELENS_TEST_POSTGRES_URL")
     if not dsn:
@@ -592,6 +608,14 @@ async def test_postgres_persists_idempotently_in_isolated_schema(
     try:
         async with engine.begin() as connection:
             await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            if legacy_schema:
+                await connection.run_sync(REQUEST_TELEMETRY.create)
+                await connection.execute(
+                    text(
+                        f'ALTER TABLE "{schema}".request_telemetry '
+                        "DROP COLUMN router_reason, DROP COLUMN router_latency_ms"
+                    )
+                )
 
         app = create_app(settings)
         async with (

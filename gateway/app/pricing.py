@@ -1,6 +1,7 @@
 """Load versioned provider rates and estimate charges in USD."""
 
 import json
+from collections.abc import Sequence
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from pathlib import Path
 from typing import Annotated, Self
@@ -78,3 +79,13 @@ def round_usd(amount: Decimal) -> Decimal:
     precision = max(1, amount.adjusted() + 10)
     with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)):
         return amount.quantize(_USD_QUANTUM, rounding=ROUND_HALF_EVEN)
+
+
+def round_total_usd(amounts: Sequence[Decimal]) -> Decimal:
+    lowest_exponent = min(
+        (int(amount.as_tuple().exponent) for amount in amounts), default=0
+    )
+    highest_digit = max((amount.adjusted() for amount in amounts), default=0)
+    precision = max(1, highest_digit - lowest_exponent + len(str(len(amounts))) + 1)
+    with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+        return round_usd(sum(amounts, Decimal(0)))

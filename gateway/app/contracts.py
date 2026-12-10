@@ -290,6 +290,14 @@ RoutingReason = Literal["onnx_score", "router_timeout", "router_unavailable"]
 JudgeWinner = Literal["primary", "shadow", "tie"]
 
 
+def tier_for_score(score: float) -> Tier:
+    if score >= 0.67:
+        return "tier_3"
+    if score >= 0.33:
+        return "tier_2"
+    return "tier_1"
+
+
 class RoutingDecision(Contract):
     complexity_score: UnitScore
     selected_tier: Tier
@@ -300,12 +308,7 @@ class RoutingDecision(Contract):
     def validate_tier(self) -> Self:
         if self.reason != "onnx_score" and self.complexity_score != 1:
             raise ValueError("router degradation requires complexity_score=1")
-        expected: Tier = "tier_1"
-        if self.complexity_score >= 0.67:
-            expected = "tier_3"
-        elif self.complexity_score >= 0.33:
-            expected = "tier_2"
-        if self.selected_tier != expected:
+        if self.selected_tier != tier_for_score(self.complexity_score):
             raise ValueError("selected_tier must match the complexity score")
         return self
 

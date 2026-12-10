@@ -10,10 +10,21 @@ Copy `.env.example` to `.env` to configure the service.
   Clients send the key in `Authorization: Bearer <gateway-key>`.
 - Set `ROUTELENS_PRIMARY_BASE_URL` to the upstream API root, including its
   version path, and configure `ROUTELENS_PRIMARY_API_KEY` and
-  `ROUTELENS_PRIMARY_TIER_3_MODEL` for the concrete model to serve.
+  `ROUTELENS_PRIMARY_TIER_3_MODEL`. Set the corresponding Tier 1 and Tier 2
+  model names to serve those tiers with different models. An unset Tier 1 or
+  Tier 2 model uses that provider's Tier 3 model.
+- Set `ROUTELENS_ROUTER_MODEL_PATH` to a versioned ONNX artifact that follows
+  the [router contract](docs/SPEC.md#routing-caching-and-shadow-evaluation).
+  The gateway selects Tier 3 if the router is unavailable or exceeds its
+  20 ms budget.
+- Configure the optional `ROUTELENS_FALLBACK_*` settings for a distinct
+  upstream. The gateway can admit one fallback attempt in the selected tier
+  before the response is committed, subject to the remaining request deadline.
 - Set `POSTGRES_PASSWORD` and the Postgres connection settings. The background
   writer creates the `request_telemetry` table on the first write. The database
-  role needs permission to create the table or insert into an existing table.
+  role needs permission to insert records and create the table on first use.
+  Upgrading an existing table also requires permission to add the routing reason
+  and latency columns once.
 
 With Postgres running, start the gateway with `uv run uvicorn gateway.app:app`.
 `GET /healthz` reports process liveness.
