@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "routelens"
+version = "0.1.0"
+description = "OpenAI-compatible LLM gateway"
+requires-python = ">=3.12"
+dependencies = [
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "onnxruntime>=1.20,<2",
+    "pydantic>=2.10,<3",
+    "pydantic-settings>=2.7,<3",
+    "qdrant-client>=1.13,<2",
+    "redis>=5.2,<8",
+    "sqlalchemy[asyncio]>=2.0,<3",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14,<3",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.25,<2",
+    "respx>=0.22,<1",
+    "ruff>=0.9,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["gateway"]
+exclude = ["/gateway/tests"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+
+[tool.pytest.ini_options]
+minversion = "8.3"
+testpaths = ["gateway/tests"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
