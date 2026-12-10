@@ -23,7 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from .contracts import ShadowEvalRecord
 from .deadlines import Deadline, DeadlineExceeded
@@ -52,6 +52,17 @@ SHADOW_EVALUATIONS = Table(
 )
 
 
+async def prepare_shadow_evaluations(
+    connection: AsyncConnection, *, schema: str = "public"
+) -> None:
+    # Startup can race across gateway processes sharing the same database.
+    await connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:table_name))"),
+        {"table_name": f"{schema}.{SHADOW_EVALUATIONS.name}"},
+    )
+    await connection.run_sync(SHADOW_EVALUATIONS.create, checkfirst=True)
+
+
 class ShadowStore(Protocol):
     async def exists(self, request_id: str) -> bool: ...
 
@@ -77,16 +88,7 @@ class PostgresShadowStore:
         if self._prepared:
             return
         async with self._engine.begin() as connection:
-            # Startup can race across gateway processes sharing the same database.
-            await connection.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:table_name))"),
-                {"table_name": f"{self._schema}.{SHADOW_EVALUATIONS.name}"},
-            )
-            await connection.run_sync(
-                lambda sync_connection: SHADOW_EVALUATIONS.create(
-                    sync_connection, checkfirst=True
-                )
-            )
+            await prepare_shadow_evaluations(connection, schema=self._schema)
         self._prepared = True
 
     async def exists(self, request_id: str) -> bool:

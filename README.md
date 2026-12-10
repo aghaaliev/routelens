@@ -1,73 +1,106 @@
-# smartllmgateway
+# RouteLens
 
-RouteLens serves OpenAI-compatible `POST /v1/chat/completions` requests using
-the public model `routelens-auto`. Set `stream: true` for server-sent events.
+RouteLens is an OpenAI-compatible gateway that routes routine requests to fast mini models and gives harder requests access to heavy reasoning models. A middle tier covers prompts that need more capability at a lower cost than the heaviest model. The Pareto dashboard shows the cost, judged quality, and p95 latency of each served model so teams can see what they gain by moving up a tier.
 
-Copy `.env.example` to `.env` to configure the service.
+Send requests to `POST /v1/chat/completions` with the model alias `routelens-auto`. The response identifies the concrete model that served the request.
 
-- Set either `ROUTELENS_GATEWAY_API_KEY` for tenant `default` or
-  `ROUTELENS_GATEWAY_API_KEYS` to a JSON object mapping tenants to unique keys.
-  Clients send the key in `Authorization: Bearer <gateway-key>`.
-- Set `ROUTELENS_PRIMARY_BASE_URL` to the upstream API root, including its
-  version path, and configure `ROUTELENS_PRIMARY_API_KEY` and
-  `ROUTELENS_PRIMARY_TIER_3_MODEL`. Set the corresponding Tier 1 and Tier 2
-  model names to serve those tiers with different models. An unset Tier 1 or
-  Tier 2 model uses that provider's Tier 3 model.
-- Set `ROUTELENS_ROUTER_MODEL_PATH` to a versioned ONNX artifact that follows
-  the [router contract](docs/SPEC.md#routing-caching-and-shadow-evaluation).
-  The gateway selects Tier 3 if the router is unavailable or exceeds its
-  20 ms budget.
-- Configure the optional `ROUTELENS_FALLBACK_*` settings for a distinct
-  upstream. The gateway can admit one fallback attempt in the selected tier
-  before the response is committed, subject to the remaining request deadline.
-- Set `ROUTELENS_REDIS_URL` to enable exact response caching. For semantic
-  reuse, also set `ROUTELENS_QDRANT_URL` and `ROUTELENS_EMBEDDING_MODEL_PATH`
-  with an artifact that follows the [embedding contract](docs/SPEC.md#routing-caching-and-shadow-evaluation).
-  Eligible requests use `temperature: 0` and a single non-streaming user turn.
-  Use `ROUTELENS_CACHE_POLICY_REVISION` to invalidate entries when serving
-  policy changes outside the gateway configuration.
-- Set `POSTGRES_PASSWORD` and the Postgres connection settings. The background
-  writer creates the `request_telemetry` table on the first write. The database
-  role needs permission to insert records and create the table on first use.
-  Upgrading an existing table also requires permission to add the routing and
-  cache audit columns once.
+## Quickstart
 
-With Postgres running, start the gateway with `uv run uvicorn gateway.app:app`.
-`GET /healthz` reports process liveness.
+Install [uv](https://docs.astral.sh/uv/) and Docker with Compose 2.24 or later. From the repository root, copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` and `ROUTELENS_GATEWAY_API_KEY` to local values you choose. The demo uses synthetic request telemetry and pairwise scores, so it needs no provider API keys.
 
-Set `ROUTELENS_PRICING_FILE` to a JSON file to record estimated costs. Use the
-configured concrete model name as the key under `primary`. Rates are USD per
-million tokens.
+```bash
+docker compose up --build -d --wait
+uv run scripts/seed_demo.py
+```
 
-```json
-{
-  "revision": "2026-01",
-  "providers": {
-    "primary": {
-      "example-model": {
-        "prompt_usd_per_million": "1.25",
-        "completion_usd_per_million": "5.00"
+Open [the dashboard](http://localhost:8008/dashboard), enter your gateway API key, and click **Refresh**. The default range shows seven UTC calendar dates. Click a plot marker to inspect its cost, quality, and p95 latency. The seed command can be rerun to refresh the same demo records for the current dates. With multiple gateway tenants configured, select a tenant using `uv run scripts/seed_demo.py --tenant <tenant-id>` and enter that tenant's key.
+
+The demo shows 1,600 completions and 320 paired judgments. The selected tiers cost an estimated $2.37 for provider-served requests, 42.7% below the $4.14 estimate for those same synthetic tokens at Tier 3 rates.
+
+![RouteLens dashboard in Chromium showing the seeded three-tier Pareto frontier and per-model latency, cost, and quality](docs/assets/dashboard-preview.png)
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph Hot["Hot path · POST /v1/chat/completions"]
+        direction LR
+        Cache["Exact and semantic cache<br/>Redis + Qdrant"]
+        Router["ONNX router"]
+        Breaker["Circuit breaker<br/>Same-tier fallback"]
+        Tee["SSE tee"]
+        Response["Client response"]
+        Cache -->|Miss or bypass| Router --> Breaker -->|Stream| Tee --> Response
+        Cache -->|Hit| Response
+        Breaker -->|JSON| Response
+    end
+
+    subgraph Cold["Cold path"]
+        direction LR
+        Streams["Redis Streams"]
+        Worker["Shadow worker"]
+        Judge["Pairwise judge"]
+        DB[("PostgreSQL<br/>Telemetry + evaluations")]
+        Dashboard["Pareto dashboard"]
+        Streams --> Worker --> Judge --> DB --> Dashboard
+    end
+
+    Hot -.->|Async handoff| Cold
+```
+
+The request writer persists telemetry directly to PostgreSQL. Sampled completions enter Redis Streams for shadow evaluation.
+
+## Verified engineering guarantees
+
+| Area | Behavior exercised by the test suite |
+| --- | --- |
+| Streaming | Sends the first normalized SSE frame while the upstream is still producing output, preserves tool-call order, and cancels the upstream on disconnect. Post-commit failures end the stream without a success marker. |
+| Routing and resilience | Enforces the router budget and selects Tier 3 on degradation. A per-provider breaker grants one half-open probe per worker and permits at most one same-tier fallback before response commitment and within the original deadline. |
+| Cache isolation | Scopes reuse by tenant and serving policy, checks protected entities and numbers, and records zero provider tokens and cost on a hit. Cache timeouts proceed to routing. |
+| Telemetry and evaluation | Reserves bounded telemetry capacity at admission. Persists request records asynchronously and drains on graceful shutdown. Runs sampled shadow completions and judging off the response path, and acknowledges jobs after idempotent persistence. |
+| Tenant-scoped analytics | Joins telemetry and judged pairs in PostgreSQL for the authenticated tenant and UTC interval. The frontier minimizes mean cost and nearest-rank p95 latency and maximizes mean judged quality. |
+
+## Connect live providers
+
+- Configure `ROUTELENS_PRIMARY_BASE_URL` (including the version path), `ROUTELENS_PRIMARY_API_KEY`, and `ROUTELENS_PRIMARY_TIER_3_MODEL`. Set the corresponding Tier 1 and Tier 2 model names to route across distinct models. Unset model names inherit Tier 3. To use a distinct fallback provider, configure the corresponding `ROUTELENS_FALLBACK_*` settings.
+- Set `ROUTELENS_ROUTER_MODEL_PATH` to a versioned ONNX artifact. Redis supports exact caching. Semantic reuse also needs Qdrant and an ONNX embedding artifact at `ROUTELENS_EMBEDDING_MODEL_PATH`. Mount artifacts in the gateway container when using Compose. [ONNX tensor interfaces](docs/SPEC.md#routing-caching-and-shadow-evaluation)
+- Set `ROUTELENS_PRICING_FILE` to a mounted JSON pricing table keyed by provider and concrete model. Rates are USD per million tokens. The gateway stores the rate revision with each request.
+
+  ```json
+  {
+    "revision": "example-v1",
+    "providers": {
+      "primary": {
+        "your-model": {
+          "prompt_usd_per_million": "1.25",
+          "completion_usd_per_million": "5.00"
+        }
       }
     }
   }
-}
+  ```
+
+- Set `ROUTELENS_SHADOW_ENABLED=true` and configure the shadow and judge targets to collect live pairwise evaluations. The sample rate defaults to 1%. The database role needs permission to create and upgrade the telemetry and evaluation tables on first use.
+- Clients authenticate with `Authorization: Bearer <gateway-key>`. Use either `ROUTELENS_GATEWAY_API_KEY` for the default tenant or `ROUTELENS_GATEWAY_API_KEYS` for a JSON map of tenant IDs to unique keys. `GET /healthz` checks process liveness.
+
+## Verify and benchmark
+
+```bash
+uv run ruff check .
+uv run mypy gateway/app
+uv run pytest -v
 ```
 
-## Pareto analytics
+For the PostgreSQL and Redis integration tests, set `ROUTELENS_TEST_POSTGRES_URL` to a disposable `postgresql+asyncpg://` database URL whose role can create and drop schemas, and set `ROUTELENS_TEST_REDIS_URL` to a test Redis URL. Install Chromium with `uv run playwright install chromium` or set `ROUTELENS_TEST_CHROMIUM_EXECUTABLE` to an installed Chromium binary.
 
-Open `/dashboard` on the running gateway, enter your gateway API key, and
-select a UTC date range. Each date represents midnight UTC. The start date is
-included and the end date is excluded.
+With Redis and Qdrant running, measure local router, cache, and streaming latency using the mocked upstream.
 
-`GET /v1/analytics/pareto` accepts the same bearer key as chat completions and
-requires `start` and `end` timestamps with explicit UTC offsets. It returns
-the UTC interval, a `models` array with per-model metrics and sample counts,
-and a `frontier` array of model IDs. Both arrays are ordered by model ID. Cost
-means are decimal strings in USD. Missing cost or quality means are `null`.
+```bash
+uv run --locked benchmarks/run_overhead_bench.py
+```
 
-To run the analytics acceptance tests, set `ROUTELENS_TEST_POSTGRES_URL` to a
-`postgresql+asyncpg://` test database URL. The test role needs permission to
-create and drop isolated schemas. Install Chromium with
-`uv run playwright install chromium` or set `ROUTELENS_TEST_CHROMIUM_EXECUTABLE`
-to the path to an installed Chromium executable. Run the three analytics tests
-listed in the [roadmap](docs/ROADMAP.md#6-pareto-analytics-api-and-dashboard).
+| Documentation | Contents |
+| --- | --- |
+| [Specification](docs/SPEC.md) | API contracts, ONNX interfaces, timeout budgets, and telemetry semantics |
+| [Roadmap](docs/ROADMAP.md) | Six completed milestones and their acceptance tests |
+| [Benchmark report](docs/BENCHMARK_REPORT.md) | Reproduction command, measurement boundaries, and local p50/p95/p99 timings |

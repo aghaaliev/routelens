@@ -27,7 +27,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import URL, Connection
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from .contracts import RoutingReason, Tier
 
@@ -102,6 +102,42 @@ Index(
 )
 
 
+async def prepare_request_telemetry(
+    connection: AsyncConnection, *, schema: str | None = None
+) -> None:
+    # Multiple gateway workers may see the first request at the same time.
+    await connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext('routelens.request_telemetry'))")
+    )
+    await connection.run_sync(_prepare_request_telemetry, schema)
+
+
+def _prepare_request_telemetry(connection: Connection, schema: str | None) -> None:
+    REQUEST_TELEMETRY.create(connection, checkfirst=True)
+    columns = {
+        column["name"]
+        for column in inspect(connection).get_columns(
+            REQUEST_TELEMETRY.name, schema=schema
+        )
+    }
+    missing = [
+        f"ADD COLUMN {name} {sql_type}"
+        for name, sql_type in (
+            ("router_reason", "TEXT"),
+            ("router_latency_ms", "DOUBLE PRECISION"),
+            ("cache_similarity", "DOUBLE PRECISION"),
+            ("cache_guard_passed", "BOOLEAN"),
+        )
+        if name not in columns
+    ]
+    if missing:
+        quote = connection.dialect.identifier_preparer.quote
+        table = quote(REQUEST_TELEMETRY.name)
+        if schema is not None:
+            table = f"{quote(schema)}.{table}"
+        connection.exec_driver_sql(f"ALTER TABLE {table} {', '.join(missing)}")
+
+
 class PostgresTelemetryStore:
     def __init__(self, url: URL | str, *, schema: str | None = None) -> None:
         self._schema = schema
@@ -118,13 +154,7 @@ class PostgresTelemetryStore:
     async def persist(self, record: RequestTelemetry) -> None:
         if not self._prepared:
             async with self._engine.begin() as connection:
-                # Multiple gateway workers may see the first request at the same time.
-                await connection.execute(
-                    text(
-                        "SELECT pg_advisory_xact_lock(hashtext('routelens.request_telemetry'))"
-                    )
-                )
-                await connection.run_sync(self._prepare_table)
+                await prepare_request_telemetry(connection, schema=self._schema)
             self._prepared = True
 
         statement = insert(REQUEST_TELEMETRY).values(asdict(record))
@@ -136,31 +166,6 @@ class PostgresTelemetryStore:
 
     async def close(self) -> None:
         await self._engine.dispose()
-
-    def _prepare_table(self, connection: Connection) -> None:
-        REQUEST_TELEMETRY.create(connection, checkfirst=True)
-        columns = {
-            column["name"]
-            for column in inspect(connection).get_columns(
-                REQUEST_TELEMETRY.name, schema=self._schema
-            )
-        }
-        missing = [
-            f"ADD COLUMN {name} {sql_type}"
-            for name, sql_type in (
-                ("router_reason", "TEXT"),
-                ("router_latency_ms", "DOUBLE PRECISION"),
-                ("cache_similarity", "DOUBLE PRECISION"),
-                ("cache_guard_passed", "BOOLEAN"),
-            )
-            if name not in columns
-        ]
-        if missing:
-            quote = connection.dialect.identifier_preparer.quote
-            table = quote(REQUEST_TELEMETRY.name)
-            if self._schema is not None:
-                table = f"{quote(self._schema)}.{table}"
-            connection.exec_driver_sql(f"ALTER TABLE {table} {', '.join(missing)}")
 
 
 class TelemetryReservation:
