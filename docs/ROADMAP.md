@@ -61,6 +61,8 @@ uv run pytest -v gateway/tests/test_cache_eligibility.py gateway/tests/test_sema
 
 ## 5. Asynchronous shadow evaluation
 
+**Complete.** The swap flag identifies which answer appeared first in the initial presentation. Each stored score averages the two judgments for that model, with half points rounded up.
+
 - A sampled, eligible response served by an upstream provider schedules work through Redis Streams. A gated enqueue, shadow provider, and judge fixture proves those operations do not delay the client response. Sampling at 0% enqueues no jobs. Sampling at 100% enqueues one eligible job per completed request. Enqueue failure or expiry leaves the served result unchanged.
 - Give the judge the same answers in both presentation orders. Judge inputs identify the answers by position. The `ShadowEvalRecord` stores each integer score against its original model role, marks `swapped_order` correctly, derives `primary`, `shadow`, or `tie` from the scores, and stores the signed Decimal difference between shadow and primary cost.
 - The Redis Streams worker acknowledges a message after durable persistence. Redelivery after a simulated crash between persistence and acknowledgment leaves one evaluation per request. A job interrupted or expired before persistence leaves no completed evaluation record.

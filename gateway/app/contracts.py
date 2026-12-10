@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 
 class Contract(BaseModel):
@@ -339,6 +339,10 @@ class ShadowEvalRecord(Contract):
     score_shadow: JudgeScore
     judge_rationale: Nonempty
     cost_delta_usd: USDDelta
+
+    @field_serializer("cost_delta_usd", when_used="json")
+    def serialize_cost_delta(self, value: Decimal) -> str:
+        return format(value, ".8f")
 
     @model_validator(mode="after")
     def validate_winner(self) -> Self:

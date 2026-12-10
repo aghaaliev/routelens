@@ -37,6 +37,7 @@ from .pricing import PricingTable, round_total_usd
 from .provider import ChatProvider, ProviderError
 from .router import ComplexityRouter
 from .settings import Settings, TenantAuthenticator
+from .shadow_enqueue import ShadowEnqueuer, ShadowTextCapture
 from .telemetry import RequestTelemetry, TelemetryHandoff
 
 PUBLIC_MODEL = "routelens-auto"
@@ -231,6 +232,7 @@ class ChatService:
     pricing: PricingTable | None
     clock: Callable[[], float]
     cache: CompletionCache | None = None
+    shadow: ShadowEnqueuer | None = None
 
 
 class ChatResponse(Response):
@@ -469,6 +471,25 @@ class ChatResponse(Response):
             attempt.usage = completion.usage
         attempt.finish("success")
         await self._send_completion(completion, exchange, deadline, send)
+        shadow = self._service.shadow
+        choice = completion.choices[0]
+        message = choice.message
+        if (
+            shadow is not None
+            and choice.finish_reason == "stop"
+            and message.content is not None
+            and message.refusal is None
+            and message.tool_calls is None
+            and shadow.samples(attempt.provider.name, attempt.provider.model)
+        ):
+            shadow.submit(
+                exchange.request_id,
+                payload,
+                primary_provider=attempt.provider.name,
+                primary_model=attempt.provider.model,
+                primary_answer=message.content,
+                usage=attempt.usage,
+            )
         return completion
 
     async def _send_completion(
@@ -509,6 +530,8 @@ class ChatResponse(Response):
             connect=connect,
         )
         committed = False
+        shadow = self._service.shadow
+        capture: ShadowTextCapture | None = None
 
         async def forward(chunk: ChatCompletionChunk) -> None:
             exchange.observe(attempt, chunk, clock())
@@ -521,6 +544,8 @@ class ChatResponse(Response):
                             "more_body": True,
                         }
                     )
+            if capture is not None and chunk.choices:
+                capture.observe(chunk.choices[0])
 
         try:
             try:
@@ -541,6 +566,10 @@ class ChatResponse(Response):
                         }
                     )
                     committed = True
+                if shadow is not None and shadow.samples(
+                    attempt.provider.name, attempt.provider.model
+                ):
+                    capture = ShadowTextCapture()
                 await forward(first)
                 while True:
                     idle = stream_deadline.cap_for_provider(
@@ -564,6 +593,19 @@ class ChatResponse(Response):
                 with anyio.CancelScope(shield=True):
                     await upstream.aclose()
             exchange.outcome = "success"
+            if (
+                shadow is not None
+                and capture is not None
+                and (answer := capture.answer()) is not None
+            ):
+                shadow.submit(
+                    exchange.request_id,
+                    payload,
+                    primary_provider=attempt.provider.name,
+                    primary_model=attempt.provider.model,
+                    primary_answer=answer,
+                    usage=attempt.usage,
+                )
         except (ProviderError, DeadlineExceeded) as exc:
             if not committed:
                 raise
