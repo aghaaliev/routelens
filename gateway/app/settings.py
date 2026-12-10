@@ -1,4 +1,4 @@
-"""Configuration for gateway authentication, providers, caching and telemetry."""
+"""Configuration for gateway authentication, providers and background services."""
 
 from dataclasses import dataclass
 from hmac import compare_digest
@@ -9,12 +9,14 @@ from pydantic import Field, HttpUrl, RedisDsn, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
-from .contracts import CosineSimilarity, Nonempty, PositiveInt, Tier
+from .contracts import CosineSimilarity, Nonempty, PositiveInt, Tier, UnitScore
+
+type UpstreamName = Literal["primary", "fallback"]
 
 
 @dataclass(frozen=True, slots=True)
 class UpstreamSettings:
-    name: Literal["primary", "fallback"]
+    name: UpstreamName
     base_url: str
     api_key: SecretStr
     models: dict[Tier, str]
@@ -53,6 +55,15 @@ class Settings(BaseSettings):
     cache_ttl_seconds: PositiveInt = 3600
     cache_policy_revision: Nonempty = "1"
 
+    shadow_enabled: bool = False
+    shadow_sample_rate: UnitScore = 0.01
+    shadow_stream: Nonempty = "routelens:shadow"
+    shadow_consumer_group: Nonempty = "routelens-shadow-workers"
+    shadow_provider: UpstreamName = "fallback"
+    shadow_model: Nonempty | None = None
+    judge_provider: UpstreamName = "primary"
+    judge_model: Nonempty | None = None
+
     postgres_user: Annotated[str, Field(validation_alias="POSTGRES_USER")] = "routelens"
     postgres_password: Annotated[
         SecretStr | None, Field(validation_alias="POSTGRES_PASSWORD")
@@ -71,6 +82,8 @@ class Settings(BaseSettings):
     provider_stream_idle_timeout_ms: Annotated[int, Field(gt=0)] = 15_000
     router_timeout_ms: PositiveInt = 20
     cache_timeout_ms: PositiveInt = 75
+    shadow_enqueue_timeout_ms: PositiveInt = 15
+    shadow_job_timeout_ms: PositiveInt = 60_000
     breaker_failure_threshold: PositiveInt = 3
     breaker_cooldown_ms: PositiveInt = 30_000
 
@@ -89,7 +102,11 @@ class Settings(BaseSettings):
         if len(keys) != len(credentials):
             raise ValueError("gateway credentials must be unique across tenants")
 
-        self.upstreams()
+        upstreams = self.upstreams()
+        if self.shadow_enabled:
+            if self.redis_url is None or self.postgres_password is None:
+                raise ValueError("shadow evaluation requires Redis and PostgreSQL")
+            self.shadow_targets(upstreams)
         if self.first_chunk_timeout_ms > self.stream_timeout_ms:
             raise ValueError(
                 "first chunk budget must fit within the total stream budget"
@@ -125,6 +142,25 @@ class Settings(BaseSettings):
             upstream for upstream in (primary, fallback) if upstream is not None
         )
 
+    def shadow_targets(
+        self, upstreams: tuple[UpstreamSettings, ...]
+    ) -> tuple[tuple[UpstreamSettings, str], tuple[UpstreamSettings, str]]:
+        providers = {upstream.name: upstream for upstream in upstreams}
+        shadow, judge = (
+            providers.get(self.shadow_provider),
+            providers.get(self.judge_provider),
+        )
+        if (
+            shadow is None
+            or judge is None
+            or not self.shadow_model
+            or not self.judge_model
+        ):
+            raise ValueError(
+                "configure the shadow and judge providers and models together"
+            )
+        return (shadow, self.shadow_model), (judge, self.judge_model)
+
     def tenant_credentials(self) -> dict[str, SecretStr]:
         if self.gateway_api_key is not None:
             return {"default": self.gateway_api_key}
@@ -144,7 +180,7 @@ class Settings(BaseSettings):
 
 
 def _upstream(
-    name: Literal["primary", "fallback"],
+    name: UpstreamName,
     base_url: HttpUrl | None,
     api_key: SecretStr | None,
     tier_1: str | None,

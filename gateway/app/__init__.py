@@ -8,6 +8,9 @@ from time import monotonic
 
 import httpx
 from fastapi import FastAPI, Request
+from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from starlette.responses import JSONResponse, Response
 
 from .cache import CompletionCache
@@ -19,6 +22,9 @@ from .pricing import PricingTable
 from .provider import OpenAIProvider
 from .router import ComplexityRouter
 from .settings import Settings, TenantAuthenticator, UpstreamSettings
+from .shadow_enqueue import ShadowEnqueuer
+from .shadow_judge import ShadowEvaluator
+from .shadow_worker import PostgresShadowStore, ShadowWorker
 from .telemetry import PostgresTelemetryStore, TelemetryHandoff, TelemetryStore
 
 
@@ -34,12 +40,76 @@ def _cache_policy_revision(
     return sha256(dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
+async def _start_shadow(
+    config: Settings,
+    upstreams: tuple[UpstreamSettings, ...],
+    pricing: PricingTable | None,
+    clock: Callable[[], float],
+    stack: AsyncExitStack,
+) -> ShadowEnqueuer:
+    redis_url, postgres_url = config.redis_url, config.postgres_url()
+    if redis_url is None or postgres_url is None:
+        raise ValueError("shadow evaluation requires Redis and PostgreSQL")
+
+    (shadow_upstream, shadow_model), (judge_upstream, judge_model) = (
+        config.shadow_targets(upstreams)
+    )
+    client = await stack.enter_async_context(httpx.AsyncClient(timeout=None))
+    shadow_provider, judge_provider = (
+        OpenAIProvider(
+            client,
+            name=upstream.name,
+            model=model,
+            base_url=upstream.base_url,
+            api_key=upstream.api_key.get_secret_value(),
+        )
+        for upstream, model in (
+            (shadow_upstream, shadow_model),
+            (judge_upstream, judge_model),
+        )
+    )
+    store = PostgresShadowStore(postgres_url)
+    stack.push_async_callback(store.close)
+    # Retrying XADD after a lost reply could insert the same completion twice.
+    publisher = Redis.from_url(str(redis_url), retry=Retry(NoBackoff(), 0))
+    stack.push_async_callback(publisher.aclose)
+    consumer = Redis.from_url(
+        str(redis_url),
+        socket_connect_timeout=2,
+        socket_timeout=5,
+        retry=Retry(NoBackoff(), 0),
+    )
+    stack.push_async_callback(consumer.aclose)
+    worker = ShadowWorker(
+        consumer,
+        store,
+        ShadowEvaluator(shadow_provider, judge_provider, pricing, config),
+        stream=config.shadow_stream,
+        group=config.shadow_consumer_group,
+        timeout_ms=config.shadow_job_timeout_ms,
+        clock=clock,
+    )
+    await worker.start()
+    stack.push_async_callback(worker.close)
+    return ShadowEnqueuer(
+        publisher,
+        stream=config.shadow_stream,
+        shadow_provider=shadow_upstream.name,
+        shadow_model=shadow_model,
+        sample_rate=config.shadow_sample_rate,
+        timeout_ms=config.shadow_enqueue_timeout_ms,
+        clock=clock,
+        pricing=pricing,
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     telemetry_store: TelemetryStore | None = None,
     clock: Callable[[], float] = monotonic,
     cache: CompletionCache | None = None,
+    shadow: ShadowEnqueuer | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -110,6 +180,13 @@ def create_app(
             handoff = TelemetryHandoff(config.telemetry_capacity, store)
             await handoff.start()
             stack.push_async_callback(handoff.close)
+
+            enqueuer = shadow
+            if enqueuer is None and config.shadow_enabled:
+                enqueuer = await _start_shadow(config, upstreams, pricing, clock, stack)
+            if enqueuer is not None:
+                stack.push_async_callback(enqueuer.close)
+
             application.state.telemetry = handoff
             application.state.chat_service = ChatService(
                 settings=config,
@@ -120,6 +197,7 @@ def create_app(
                 pricing=pricing,
                 clock=clock,
                 cache=completion_cache,
+                shadow=enqueuer,
             )
             try:
                 yield
