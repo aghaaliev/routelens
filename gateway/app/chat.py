@@ -18,12 +18,15 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
+from .cache import CompletionCache
 from .circuit_breaker import BreakerOutcome, CircuitBreaker
 from .contracts import (
     APIError,
     APIErrorEnvelope,
+    CacheResult,
     ChatCompletionChunk,
     ChatCompletionRequest,
+    ChatCompletionResponse,
     CompletionUsage,
     ErrorCode,
     RoutingDecision,
@@ -132,12 +135,14 @@ class _Exchange:
     created: int
     started: float
     tenant_id: str | None = None
+    cache_result: CacheResult | None = None
     routing: RoutingDecision | None = None
     attempts: list[_Attempt] = field(default_factory=list)
     fallback_triggered: bool = False
     ttft_ms: float | None = None
     outcome: Literal["success", "error", "client_disconnected"] = "error"
-    response_finished: bool = False
+    finished_at: float | None = None
+    completed_at: datetime | None = None
 
     @property
     def completion_id(self) -> str:
@@ -160,6 +165,16 @@ class _Exchange:
 
     def record(self, now: float, pricing: PricingTable | None) -> RequestTelemetry:
         provider = self.attempts[-1].provider if self.attempts else None
+        cache = self.cache_result
+        cached_response = (
+            cache.cached_response
+            if cache is not None and self.outcome == "success"
+            else None
+        )
+        finished_at = self.finished_at if self.finished_at is not None else now
+        model = provider.model if provider is not None else None
+        if cached_response is not None:
+            model = cached_response.model
         usages = [
             attempt.usage for attempt in self.attempts if attempt.usage is not None
         ]
@@ -185,17 +200,19 @@ class _Exchange:
         return RequestTelemetry(
             request_id=self.request_id,
             tenant_id=self.tenant_id,
-            completed_at=datetime.now(UTC),
+            completed_at=self.completed_at or datetime.now(UTC),
             outcome=self.outcome,
-            cache_hit=False,
+            cache_hit=cached_response is not None,
+            cache_similarity=cache.similarity if cache is not None else None,
+            cache_guard_passed=cache.guard_passed if cache is not None else None,
             router_score=self.routing.complexity_score if self.routing else None,
             selected_tier=self.routing.selected_tier if self.routing else None,
             router_reason=self.routing.reason if self.routing else None,
             router_latency_ms=self.routing.router_latency_ms if self.routing else None,
             provider=provider.name if provider is not None else None,
-            model=provider.model if provider is not None else None,
+            model=model,
             ttft_ms=self.ttft_ms,
-            total_latency_ms=self.elapsed_ms(now),
+            total_latency_ms=self.elapsed_ms(finished_at),
             prompt_tokens=prompt,
             completion_tokens=completion,
             estimated_cost_usd=cost,
@@ -213,6 +230,7 @@ class ChatService:
     telemetry: TelemetryHandoff
     pricing: PricingTable | None
     clock: Callable[[], float]
+    cache: CompletionCache | None = None
 
 
 class ChatResponse(Response):
@@ -248,7 +266,8 @@ class ChatResponse(Response):
             if message["type"] == "http.response.body" and not message.get(
                 "more_body", False
             ):
-                exchange.response_finished = True
+                exchange.finished_at = self._service.clock()
+                exchange.completed_at = datetime.now(UTC)
 
         try:
             async with anyio.create_task_group() as tasks:
@@ -257,7 +276,8 @@ class ChatResponse(Response):
                 except ClientDisconnect:
                     exchange.outcome = "client_disconnected"
                 except asyncio.CancelledError:
-                    exchange.outcome = "client_disconnected"
+                    if exchange.finished_at is None:
+                        exchange.outcome = "client_disconnected"
                     raise
                 finally:
                     tasks.cancel_scope.cancel()
@@ -269,7 +289,7 @@ class ChatResponse(Response):
     async def _watch_disconnect(self, tasks: TaskGroup, exchange: _Exchange) -> None:
         while True:
             if (await self._request.receive())["type"] == "http.disconnect":
-                if not exchange.response_finished:
+                if exchange.finished_at is None:
                     exchange.outcome = "client_disconnected"
                     tasks.cancel_scope.cancel()
                 return
@@ -327,11 +347,36 @@ class ChatResponse(Response):
                 else settings.request_timeout_ms
             )
             deadline = Deadline(exchange.started + initial_budget / 1000, clock)
+            cache = self._service.cache
+            cache_context = None
+            if cache is not None:
+                exchange.cache_result, cache_context = await cache.lookup(
+                    payload, exchange.tenant_id, deadline
+                )
+                if (
+                    exchange.cache_result is not None
+                    and (cached := exchange.cache_result.cached_response) is not None
+                ):
+                    cached_completion = cached.model_copy(
+                        update={
+                            "id": exchange.completion_id,
+                            "created": exchange.created,
+                            "usage": None,
+                        }
+                    )
+                    await self._send_completion(
+                        cached_completion, exchange, deadline, send
+                    )
+                    return
             async with deadline.enforce():
                 exchange.routing = await self._service.router.route(payload)
-            await self._try_providers(
+            completion = await self._try_providers(
                 payload, exchange.routing.selected_tier, exchange, deadline, send
             )
+            if (
+                cache is not None and cache_context is not None and completion is not None
+            ):
+                await cache.store(cache_context, completion, deadline)
         except ValidationError as exc:
             error = _api_error(
                 400,
@@ -358,7 +403,7 @@ class ChatResponse(Response):
         exchange: _Exchange,
         deadline: Deadline,
         send: Send,
-    ) -> None:
+    ) -> ChatCompletionResponse | None:
         settings = self._service.settings
         last_error: ProviderError | DeadlineExceeded | None = None
         for candidate in self._service.candidates:
@@ -383,11 +428,10 @@ class ChatResponse(Response):
             try:
                 if payload.stream:
                     await self._stream(payload, attempt, exchange, phase, connect, send)
-                else:
-                    await self._complete(
-                        payload, attempt, exchange, deadline, phase, connect, send
-                    )
-                return
+                    return None
+                return await self._complete(
+                    payload, attempt, exchange, deadline, phase, connect, send
+                )
             except (ProviderError, DeadlineExceeded) as exc:
                 if exc.qualifying:
                     attempt.finish("failure")
@@ -414,7 +458,7 @@ class ChatResponse(Response):
         phase: Deadline,
         connect: Deadline,
         send: Send,
-    ) -> None:
+    ) -> ChatCompletionResponse:
         async with _provider_phase(phase):
             completion = await attempt.provider.complete(
                 payload,
@@ -424,6 +468,16 @@ class ChatResponse(Response):
             )
             attempt.usage = completion.usage
         attempt.finish("success")
+        await self._send_completion(completion, exchange, deadline, send)
+        return completion
+
+    async def _send_completion(
+        self,
+        completion: ChatCompletionResponse,
+        exchange: _Exchange,
+        deadline: Deadline,
+        send: Send,
+    ) -> None:
         body = completion.model_dump(mode="json", exclude_none=True)
         body["choices"][0]["message"]["content"] = completion.choices[0].message.content
         response = JSONResponse(body, headers=exchange.headers)
@@ -515,7 +569,7 @@ class ChatResponse(Response):
                 raise
             if exc.qualifying:
                 attempt.finish("failure")
-            if exchange.response_finished:
+            if exchange.finished_at is not None:
                 return
             remaining = max(0.0, stream_deadline.when - clock())
             if remaining == 0 or isinstance(exc, DeadlineExceeded):

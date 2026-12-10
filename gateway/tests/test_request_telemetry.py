@@ -613,7 +613,8 @@ async def test_postgres_persists_idempotently_in_isolated_schema(
                 await connection.execute(
                     text(
                         f'ALTER TABLE "{schema}".request_telemetry '
-                        "DROP COLUMN router_reason, DROP COLUMN router_latency_ms"
+                        "DROP COLUMN router_reason, DROP COLUMN router_latency_ms, "
+                        "DROP COLUMN cache_similarity, DROP COLUMN cache_guard_passed"
                     )
                 )
 
@@ -640,6 +641,8 @@ async def test_postgres_persists_idempotently_in_isolated_schema(
             )
         record = RequestTelemetry(**dict(saved))
         assert record.request_id == response.headers["X-Request-ID"]
+        assert record.cache_similarity is None
+        assert record.cache_guard_passed is None
         assert record.ttft_ms is None
         assert record.total_latency_ms >= 0
         assert_priced_attempt(record)

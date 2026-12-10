@@ -49,6 +49,8 @@ uv run pytest -v gateway/tests/test_complexity_router.py gateway/tests/test_prov
 
 ## 4. Semantic caching and entity and number guard
 
+**Complete.**
+
 - Eligible deterministic, non-streaming text requests can hit the exact cache or reuse a Qdrant candidate whose ONNX embedding meets the cosine similarity threshold. Assert the candidate order and inclusive similarity boundary against a controlled vector fixture. On a verified hit the provider call count is zero, and the current request records zero upstream tokens and cost.
 - Prompts with different entities or numbers, or a candidate from a different tenant, policy, or transform, bypass the candidate even at the highest similarity. Streams, tool calls, and ineligible requests bypass cache lookup and insertion. An incomplete or failed provider response creates no cache entry.
 - A cache lookup or guard exceeding the shared 75 ms cache budget, or a Redis or Qdrant error, returns a miss and continues to the provider. The recorded `CacheResult` agrees with the response path for a hit, a guard rejection, and a miss without a candidate.

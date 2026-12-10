@@ -1,15 +1,15 @@
-"""Configuration for gateway authentication, routing, providers and telemetry."""
+"""Configuration for gateway authentication, providers, caching and telemetry."""
 
 from dataclasses import dataclass
 from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, HttpUrl, SecretStr, model_validator
+from pydantic import Field, HttpUrl, RedisDsn, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
-from .contracts import Nonempty, PositiveInt, Tier
+from .contracts import CosineSimilarity, Nonempty, PositiveInt, Tier
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +44,15 @@ class Settings(BaseSettings):
     router_model_path: Path | None = None
     pricing_file: Path | None = None
 
+    redis_url: RedisDsn | None = None
+    qdrant_url: HttpUrl | None = None
+    qdrant_api_key: SecretStr | None = None
+    qdrant_collection: Nonempty = "routelens_cache"
+    embedding_model_path: Path | None = None
+    cache_similarity_threshold: CosineSimilarity = 0.95
+    cache_ttl_seconds: PositiveInt = 3600
+    cache_policy_revision: Nonempty = "1"
+
     postgres_user: Annotated[str, Field(validation_alias="POSTGRES_USER")] = "routelens"
     postgres_password: Annotated[
         SecretStr | None, Field(validation_alias="POSTGRES_PASSWORD")
@@ -61,6 +70,7 @@ class Settings(BaseSettings):
     provider_first_chunk_timeout_ms: Annotated[int, Field(gt=0)] = 8_000
     provider_stream_idle_timeout_ms: Annotated[int, Field(gt=0)] = 15_000
     router_timeout_ms: PositiveInt = 20
+    cache_timeout_ms: PositiveInt = 75
     breaker_failure_threshold: PositiveInt = 3
     breaker_cooldown_ms: PositiveInt = 30_000
 
