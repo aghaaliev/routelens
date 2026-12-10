@@ -20,11 +20,17 @@ Copy `.env.example` to `.env` to configure the service.
 - Configure the optional `ROUTELENS_FALLBACK_*` settings for a distinct
   upstream. The gateway can admit one fallback attempt in the selected tier
   before the response is committed, subject to the remaining request deadline.
+- Set `ROUTELENS_REDIS_URL` to enable exact response caching. For semantic
+  reuse, also set `ROUTELENS_QDRANT_URL` and `ROUTELENS_EMBEDDING_MODEL_PATH`
+  with an artifact that follows the [embedding contract](docs/SPEC.md#routing-caching-and-shadow-evaluation).
+  Eligible requests use `temperature: 0` and a single non-streaming user turn.
+  Use `ROUTELENS_CACHE_POLICY_REVISION` to invalidate entries when serving
+  policy changes outside the gateway configuration.
 - Set `POSTGRES_PASSWORD` and the Postgres connection settings. The background
   writer creates the `request_telemetry` table on the first write. The database
   role needs permission to insert records and create the table on first use.
-  Upgrading an existing table also requires permission to add the routing reason
-  and latency columns once.
+  Upgrading an existing table also requires permission to add the routing and
+  cache audit columns once.
 
 With Postgres running, start the gateway with `uv run uvicorn gateway.app:app`.
 `GET /healthz` reports process liveness.

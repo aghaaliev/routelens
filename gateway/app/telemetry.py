@@ -53,6 +53,8 @@ class RequestTelemetry:
     pricing_revision: str | None
     router_reason: RoutingReason | None = None
     router_latency_ms: float | None = None
+    cache_similarity: float | None = None
+    cache_guard_passed: bool | None = None
 
 
 class TelemetryStore(Protocol):
@@ -67,6 +69,8 @@ REQUEST_TELEMETRY = Table(
     Column("completed_at", DateTime(timezone=True), nullable=False),
     Column("outcome", Text, nullable=False),
     Column("cache_hit", Boolean, nullable=False),
+    Column("cache_similarity", Double),
+    Column("cache_guard_passed", Boolean),
     Column("router_score", Double),
     Column("selected_tier", Text),
     Column("router_reason", Text),
@@ -131,6 +135,8 @@ class PostgresTelemetryStore:
             for name, sql_type in (
                 ("router_reason", "TEXT"),
                 ("router_latency_ms", "DOUBLE PRECISION"),
+                ("cache_similarity", "DOUBLE PRECISION"),
+                ("cache_guard_passed", "BOOLEAN"),
             )
             if name not in columns
         ]

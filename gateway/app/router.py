@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import file_digest
 from pathlib import Path
 from time import monotonic
 
@@ -92,6 +93,8 @@ class _OnnxScorer:
             )
 
         self.version = version
+        with path.open("rb") as artifact:
+            self.artifact_digest = file_digest(artifact, "sha256").hexdigest()
         self._session = session
 
     def __call__(
@@ -131,6 +134,7 @@ class ComplexityRouter:
             else None
         )
         self.model_version = scorer.version if scorer is not None else None
+        self.artifact_digest = scorer.artifact_digest if scorer is not None else None
 
     @classmethod
     async def load(

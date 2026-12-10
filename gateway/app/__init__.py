@@ -2,20 +2,36 @@
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from hashlib import sha256
+from json import dumps
 from time import monotonic
 
 import httpx
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, Response
 
+from .cache import CompletionCache
 from .chat import ChatResponse, ChatService, ProviderCandidate
 from .circuit_breaker import CircuitBreaker
 from .contracts import APIError, APIErrorEnvelope, BreakerSettings
+from .embedding import OnnxEmbedder
 from .pricing import PricingTable
 from .provider import OpenAIProvider
 from .router import ComplexityRouter
-from .settings import Settings, TenantAuthenticator
+from .settings import Settings, TenantAuthenticator, UpstreamSettings
 from .telemetry import PostgresTelemetryStore, TelemetryHandoff, TelemetryStore
+
+
+def _cache_policy_revision(
+    config: Settings, router: ComplexityRouter, upstreams: tuple[UpstreamSettings, ...]
+) -> str:
+    policy = (
+        config.cache_policy_revision,
+        router.artifact_digest,
+        config.router_timeout_ms,
+        [(upstream.name, upstream.base_url, upstream.models) for upstream in upstreams],
+    )
+    return sha256(dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
 def create_app(
@@ -23,6 +39,7 @@ def create_app(
     *,
     telemetry_store: TelemetryStore | None = None,
     clock: Callable[[], float] = monotonic,
+    cache: CompletionCache | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -50,12 +67,26 @@ def create_app(
             )
             stack.callback(router.close)
 
+            upstreams = config.upstreams()
+            completion_cache = cache
+            if completion_cache is None and config.redis_url is not None:
+                embedder = await OnnxEmbedder.load(
+                    config.embedding_model_path if config.qdrant_url else None
+                )
+                stack.callback(embedder.close)
+                completion_cache = CompletionCache.open(
+                    config,
+                    policy_revision=_cache_policy_revision(config, router, upstreams),
+                    embedder=embedder,
+                )
+                stack.push_async_callback(completion_cache.close)
+
             breaker_settings = BreakerSettings(
                 failure_threshold=config.breaker_failure_threshold,
                 cooldown_ms=config.breaker_cooldown_ms,
             )
             candidates = []
-            for upstream in config.upstreams():
+            for upstream in upstreams:
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(timeout=None)
                 )
@@ -88,6 +119,7 @@ def create_app(
                 telemetry=handoff,
                 pricing=pricing,
                 clock=clock,
+                cache=completion_cache,
             )
             try:
                 yield
