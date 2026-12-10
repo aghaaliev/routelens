@@ -12,6 +12,8 @@ uv run pytest -v
 
 ## 1. Architecture, contracts, and scaffolding
 
+**Complete.** The gateway package includes the executable [Pydantic v2 contracts](../gateway/app/contracts.py).
+
 - A clean Python 3.12 environment installs the gateway and its development dependencies with `uv sync --locked`.
 - With Docker Compose 2.24 or later, `POSTGRES_PASSWORD=local-check docker compose --env-file .env.example config --services` succeeds and lists `postgres`, `redis`, `qdrant`, and `gateway`. The password in this command is only used to render the configuration.
 - The gateway imports and `GET /healthz` returns HTTP 200 with `{"status":"ok"}` through ASGI without service credentials or running backing services.
