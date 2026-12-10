@@ -37,6 +37,8 @@ uv run pytest -v gateway/tests/test_chat_contract.py gateway/tests/test_chat_sse
 
 ## 3. ONNX complexity routing and provider resilience
 
+**Complete.**
+
 - Load a versioned ONNX artifact and verify inference against a fixed input corpus. Exercise scores immediately below, at, and above `0.33` and `0.67`. The boundary scores map to Tier 2 and Tier 3 respectively. A timeout at the 20 ms routing budget or an unavailable model yields a Tier 3 decision with score `1.0` and an explicit fallback reason.
 - For one provider, three consecutive qualifying failures open the circuit. Before 30 seconds elapse, no call reaches the open provider. At the 30-second boundary, concurrent requests admit exactly one half-open probe. Probe success closes the circuit and resets the count. A qualifying probe failure restarts the cooldown. Failures and successes from another provider leave this circuit unchanged.
 - A retryable failure before response commitment admits at most one fallback to a distinct provider within the remaining deadline. Test the connect, non-stream response, first chunk, stream idle, and total budgets against a fake clock. Exercise a 12-second non-stream attempt timeout that leaves time for fallback, and an exhausted absolute deadline that prevents fallback. Once the client stream is committed, the fallback provider receives zero calls. Telemetry identifies the provider and model that served the response and marks fallback when that provider is admitted, including when the primary is skipped.

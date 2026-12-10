@@ -8,10 +8,12 @@ import httpx
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, Response
 
-from .chat import ChatResponse, ChatService
-from .contracts import APIError, APIErrorEnvelope
+from .chat import ChatResponse, ChatService, ProviderCandidate
+from .circuit_breaker import CircuitBreaker
+from .contracts import APIError, APIErrorEnvelope, BreakerSettings
 from .pricing import PricingTable
 from .provider import OpenAIProvider
+from .router import ComplexityRouter
 from .settings import Settings, TenantAuthenticator
 from .telemetry import PostgresTelemetryStore, TelemetryHandoff, TelemetryStore
 
@@ -41,24 +43,37 @@ def create_app(
                 if config.pricing_file
                 else None
             )
-            provider = None
-            if (
-                config.primary_base_url is not None
-                and config.primary_api_key is not None
-                and config.primary_tier_3_model is not None
-            ):
-                connect = config.provider_connect_timeout_ms / 1000
+            router = await ComplexityRouter.load(
+                config.router_model_path,
+                timeout_ms=config.router_timeout_ms,
+                clock=clock,
+            )
+            stack.callback(router.close)
+
+            breaker_settings = BreakerSettings(
+                failure_threshold=config.breaker_failure_threshold,
+                cooldown_ms=config.breaker_cooldown_ms,
+            )
+            candidates = []
+            for upstream in config.upstreams():
                 client = await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        timeout=httpx.Timeout(None, connect=connect, pool=connect),
-                    )
+                    httpx.AsyncClient(timeout=None)
                 )
-                provider = OpenAIProvider(
-                    client,
-                    name="primary",
-                    model=config.primary_tier_3_model,
-                    base_url=str(config.primary_base_url),
-                    api_key=config.primary_api_key.get_secret_value(),
+                candidates.append(
+                    ProviderCandidate(
+                        models={
+                            tier: OpenAIProvider(
+                                client,
+                                name=upstream.name,
+                                model=model,
+                                base_url=upstream.base_url,
+                                api_key=upstream.api_key.get_secret_value(),
+                            )
+                            for tier, model in upstream.models.items()
+                        },
+                        breaker=CircuitBreaker(breaker_settings, clock),
+                        is_fallback=upstream.name == "fallback",
+                    )
                 )
 
             handoff = TelemetryHandoff(config.telemetry_capacity, store)
@@ -68,7 +83,8 @@ def create_app(
             application.state.chat_service = ChatService(
                 settings=config,
                 authenticator=TenantAuthenticator(config.tenant_credentials()),
-                provider=provider,
+                candidates=tuple(candidates),
+                router=router,
                 telemetry=handoff,
                 pricing=pricing,
                 clock=clock,

@@ -2,8 +2,9 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from time import time
@@ -17,6 +18,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
+from .circuit_breaker import BreakerOutcome, CircuitBreaker
 from .contracts import (
     APIError,
     APIErrorEnvelope,
@@ -24,9 +26,13 @@ from .contracts import (
     ChatCompletionRequest,
     CompletionUsage,
     ErrorCode,
+    RoutingDecision,
+    Tier,
 )
-from .pricing import PricingTable
+from .deadlines import Deadline, DeadlineExceeded
+from .pricing import PricingTable, round_total_usd
 from .provider import ChatProvider, ProviderError
+from .router import ComplexityRouter
 from .settings import Settings, TenantAuthenticator
 from .telemetry import RequestTelemetry, TelemetryHandoff
 
@@ -89,14 +95,46 @@ def _has_token(chunk: ChatCompletionChunk) -> bool:
     )
 
 
+@asynccontextmanager
+async def _provider_phase(deadline: Deadline) -> AsyncIterator[None]:
+    try:
+        async with deadline.enforce():
+            yield
+    except ProviderError:
+        deadline.check()
+        raise
+
+
+@dataclass(slots=True)
+class _Attempt:
+    provider: ChatProvider
+    breaker: CircuitBreaker
+    generation: int
+    usage: CompletionUsage | None = None
+    _finished: bool = False
+
+    def finish(self, outcome: BreakerOutcome) -> None:
+        if not self._finished:
+            self.breaker.record(self.generation, outcome)
+            self._finished = True
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderCandidate:
+    models: dict[Tier, ChatProvider]
+    breaker: CircuitBreaker
+    is_fallback: bool
+
+
 @dataclass(slots=True)
 class _Exchange:
     request_id: str
     created: int
     started: float
     tenant_id: str | None = None
-    provider: ChatProvider | None = None
-    usage: CompletionUsage | None = None
+    routing: RoutingDecision | None = None
+    attempts: list[_Attempt] = field(default_factory=list)
+    fallback_triggered: bool = False
     ttft_ms: float | None = None
     outcome: Literal["success", "error", "client_disconnected"] = "error"
     response_finished: bool = False
@@ -112,38 +150,56 @@ class _Exchange:
     def elapsed_ms(self, now: float) -> float:
         return (now - self.started) * 1000
 
-    def observe(self, chunk: ChatCompletionChunk, now: float) -> None:
+    def observe(
+        self, attempt: _Attempt, chunk: ChatCompletionChunk, now: float
+    ) -> None:
         if self.ttft_ms is None and _has_token(chunk):
             self.ttft_ms = self.elapsed_ms(now)
         if chunk.usage is not None:
-            self.usage = chunk.usage
+            attempt.usage = chunk.usage
 
     def record(self, now: float, pricing: PricingTable | None) -> RequestTelemetry:
-        provider = self.provider.name if self.provider is not None else None
-        model = self.provider.model if self.provider is not None else None
-        prompt = self.usage.prompt_tokens if self.usage is not None else None
-        completion = self.usage.completion_tokens if self.usage is not None else None
-        cost = None
-        if provider is None:
-            prompt, completion, cost = 0, 0, Decimal(0)
-        elif pricing is not None and model is not None:
-            cost = pricing.estimate_cost(provider, model, prompt, completion)
+        provider = self.attempts[-1].provider if self.attempts else None
+        usages = [
+            attempt.usage for attempt in self.attempts if attempt.usage is not None
+        ]
+        prompt = completion = None
+        cost = Decimal(0) if not self.attempts else None
+        if len(usages) == len(self.attempts):
+            prompt = sum(usage.prompt_tokens for usage in usages)
+            completion = sum(usage.completion_tokens for usage in usages)
+            if pricing is not None and self.attempts:
+                costs: list[Decimal] = []
+                for attempt, usage in zip(self.attempts, usages, strict=True):
+                    charge = pricing.unrounded_cost(
+                        attempt.provider.name,
+                        attempt.provider.model,
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                    )
+                    if charge is None:
+                        break
+                    costs.append(charge)
+                else:
+                    cost = round_total_usd(costs)
         return RequestTelemetry(
             request_id=self.request_id,
             tenant_id=self.tenant_id,
             completed_at=datetime.now(UTC),
             outcome=self.outcome,
             cache_hit=False,
-            router_score=None,
-            selected_tier=None,
-            provider=provider,
-            model=model,
+            router_score=self.routing.complexity_score if self.routing else None,
+            selected_tier=self.routing.selected_tier if self.routing else None,
+            router_reason=self.routing.reason if self.routing else None,
+            router_latency_ms=self.routing.router_latency_ms if self.routing else None,
+            provider=provider.name if provider is not None else None,
+            model=provider.model if provider is not None else None,
             ttft_ms=self.ttft_ms,
             total_latency_ms=self.elapsed_ms(now),
             prompt_tokens=prompt,
             completion_tokens=completion,
             estimated_cost_usd=cost,
-            fallback_triggered=False,
+            fallback_triggered=self.fallback_triggered,
             pricing_revision=pricing.revision if pricing is not None else None,
         )
 
@@ -152,7 +208,8 @@ class _Exchange:
 class ChatService:
     settings: Settings
     authenticator: TenantAuthenticator
-    provider: ChatProvider | None
+    candidates: tuple[ProviderCandidate, ...]
+    router: ComplexityRouter
     telemetry: TelemetryHandoff
     pricing: PricingTable | None
     clock: Callable[[], float]
@@ -230,14 +287,9 @@ class ChatResponse(Response):
             send,
         )
 
-    def _remaining(self, deadline: float) -> float:
-        remaining = deadline - self._service.clock()
-        if remaining <= 0:
-            raise TimeoutError
-        return remaining
-
     async def _serve(self, exchange: _Exchange, tasks: TaskGroup, send: Send) -> None:
         settings = self._service.settings
+        clock = self._service.clock
         exchange.tenant_id = self._service.authenticator.resolve(
             self._request.headers.getlist("authorization")
         )
@@ -249,12 +301,13 @@ class ChatResponse(Response):
             return
 
         try:
-            body_deadline = (
+            body_deadline = Deadline(
                 exchange.started
                 + max(settings.request_timeout_ms, settings.first_chunk_timeout_ms)
-                / 1000
+                / 1000,
+                clock,
             )
-            async with asyncio.timeout(self._remaining(body_deadline)):
+            async with body_deadline.enforce():
                 body = await self._request.body()
                 payload = ChatCompletionRequest.model_validate_json(body)
             tasks.start_soon(self._watch_disconnect, tasks, exchange)
@@ -268,17 +321,17 @@ class ChatResponse(Response):
                 await self._error(404, error, exchange, send)
                 return
 
-            provider = self._service.provider
-            if provider is None:
-                error = _api_error(
-                    503, "provider_unavailable", "The upstream provider is unavailable."
-                )
-                await self._error(503, error, exchange, send)
-                return
-            if payload.stream:
-                await self._stream(payload, provider, exchange, send)
-            else:
-                await self._complete(payload, provider, exchange, send)
+            initial_budget = (
+                settings.first_chunk_timeout_ms
+                if payload.stream
+                else settings.request_timeout_ms
+            )
+            deadline = Deadline(exchange.started + initial_budget / 1000, clock)
+            async with deadline.enforce():
+                exchange.routing = await self._service.router.route(payload)
+            await self._try_providers(
+                payload, exchange.routing.selected_tier, exchange, deadline, send
+            )
         except ValidationError as exc:
             error = _api_error(
                 400,
@@ -294,58 +347,134 @@ class ChatResponse(Response):
                 exchange,
                 send,
             )
-        except TimeoutError:
-            error = _api_error(
-                504, "provider_timeout", "The chat completion timed out."
-            )
+        except DeadlineExceeded as exc:
+            error = _api_error(504, "provider_timeout", str(exc))
             await self._error(504, error, exchange, send)
+
+    async def _try_providers(
+        self,
+        payload: ChatCompletionRequest,
+        tier: Tier,
+        exchange: _Exchange,
+        deadline: Deadline,
+        send: Send,
+    ) -> None:
+        settings = self._service.settings
+        last_error: ProviderError | DeadlineExceeded | None = None
+        for candidate in self._service.candidates:
+            deadline.check()
+            started = self._service.clock()
+            generation = candidate.breaker.admit()
+            if generation is None:
+                continue
+
+            attempt = _Attempt(candidate.models[tier], candidate.breaker, generation)
+            exchange.attempts.append(attempt)
+            exchange.fallback_triggered = candidate.is_fallback
+            phase_ms = (
+                settings.provider_first_chunk_timeout_ms
+                if payload.stream
+                else settings.provider_response_timeout_ms
+            )
+            phase = deadline.cap_for_provider(started + phase_ms / 1000)
+            connect = phase.cap_for_provider(
+                started + settings.provider_connect_timeout_ms / 1000
+            )
+            try:
+                if payload.stream:
+                    await self._stream(payload, attempt, exchange, phase, connect, send)
+                else:
+                    await self._complete(
+                        payload, attempt, exchange, deadline, phase, connect, send
+                    )
+                return
+            except (ProviderError, DeadlineExceeded) as exc:
+                if exc.qualifying:
+                    attempt.finish("failure")
+                deadline.check()
+                if not exc.qualifying:
+                    raise
+                last_error = exc
+            finally:
+                attempt.finish("neutral")
+
+        deadline.check()
+        if last_error is not None:
+            raise last_error
+        raise ProviderError(
+            503, "provider_unavailable", "The upstream provider is unavailable."
+        )
 
     async def _complete(
         self,
         payload: ChatCompletionRequest,
-        provider: ChatProvider,
+        attempt: _Attempt,
         exchange: _Exchange,
+        deadline: Deadline,
+        phase: Deadline,
+        connect: Deadline,
         send: Send,
     ) -> None:
-        settings = self._service.settings
-        deadline = min(
-            exchange.started + settings.request_timeout_ms / 1000,
-            self._service.clock() + settings.provider_response_timeout_ms / 1000,
-        )
-        async with asyncio.timeout(self._remaining(deadline)):
-            exchange.provider = provider
-            completion = await provider.complete(
-                payload, completion_id=exchange.completion_id, created=exchange.created
+        async with _provider_phase(phase):
+            completion = await attempt.provider.complete(
+                payload,
+                completion_id=exchange.completion_id,
+                created=exchange.created,
+                connect=connect,
             )
-            exchange.usage = completion.usage
-            body = completion.model_dump(mode="json", exclude_none=True)
-            body["choices"][0]["message"]["content"] = completion.choices[
-                0
-            ].message.content
-            response = JSONResponse(body, headers=exchange.headers)
-            self._remaining(deadline)
+            attempt.usage = completion.usage
+        attempt.finish("success")
+        body = completion.model_dump(mode="json", exclude_none=True)
+        body["choices"][0]["message"]["content"] = completion.choices[0].message.content
+        response = JSONResponse(body, headers=exchange.headers)
+        deadline.check()
         await self._json(response, send)
         exchange.outcome = "success"
 
     async def _stream(
         self,
         payload: ChatCompletionRequest,
-        provider: ChatProvider,
+        attempt: _Attempt,
         exchange: _Exchange,
+        first_deadline: Deadline,
+        connect: Deadline,
         send: Send,
     ) -> None:
         settings = self._service.settings
-        stream_deadline = exchange.started + settings.stream_timeout_ms / 1000
-        frames = self._stream_frames(payload, provider, exchange, stream_deadline)
+        clock = self._service.clock
+        stream_deadline = Deadline(
+            exchange.started + settings.stream_timeout_ms / 1000, clock
+        )
+        include_usage = (
+            payload.stream_options is not None and payload.stream_options.include_usage
+        )
+        upstream = attempt.provider.stream(
+            payload,
+            completion_id=exchange.completion_id,
+            created=exchange.created,
+            connect=connect,
+        )
         committed = False
 
-        async def forward(frame: bytes) -> None:
-            await send({"type": "http.response.body", "body": frame, "more_body": True})
+        async def forward(chunk: ChatCompletionChunk) -> None:
+            exchange.observe(attempt, chunk, clock())
+            if chunk.choices or include_usage:
+                async with stream_deadline.enforce():
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": _sse(_chunk_payload(chunk, include_usage)),
+                            "more_body": True,
+                        }
+                    )
 
         try:
             try:
-                first = await anext(frames)
-                async with asyncio.timeout(self._remaining(stream_deadline)):
+                async with _provider_phase(first_deadline):
+                    first = await anext(upstream, None)
+                    if first is None or not first.choices:
+                        raise ProviderError()
+                async with stream_deadline.enforce():
                     await send(
                         {
                             "type": "http.response.start",
@@ -358,10 +487,18 @@ class ChatResponse(Response):
                         }
                     )
                     committed = True
-                    await forward(first)
-                    async for frame in frames:
-                        await forward(frame)
-                    self._remaining(stream_deadline)
+                await forward(first)
+                while True:
+                    idle = stream_deadline.cap_for_provider(
+                        clock() + settings.provider_stream_idle_timeout_ms / 1000
+                    )
+                    async with _provider_phase(idle):
+                        chunk = await anext(upstream, None)
+                    if chunk is None:
+                        attempt.finish("success")
+                        break
+                    await forward(chunk)
+                async with stream_deadline.enforce():
                     await send(
                         {
                             "type": "http.response.body",
@@ -371,68 +508,31 @@ class ChatResponse(Response):
                     )
             finally:
                 with anyio.CancelScope(shield=True):
-                    await frames.aclose()
+                    await upstream.aclose()
             exchange.outcome = "success"
-        except (ProviderError, TimeoutError) as exc:
+        except (ProviderError, DeadlineExceeded) as exc:
             if not committed:
                 raise
-            if isinstance(exc, ProviderError):
-                error = _api_error(502, exc.code, str(exc))
-            else:
+            if exc.qualifying:
+                attempt.finish("failure")
+            if exchange.response_finished:
+                return
+            remaining = max(0.0, stream_deadline.when - clock())
+            if remaining == 0 or isinstance(exc, DeadlineExceeded):
                 error = _api_error(
                     504, "provider_timeout", "The chat completion timed out."
                 )
-            await send(
-                {
-                    "type": "http.response.body",
-                    "body": _sse(error.model_dump_json()),
-                    "more_body": False,
-                }
-            )
-
-    async def _stream_frames(
-        self,
-        payload: ChatCompletionRequest,
-        provider: ChatProvider,
-        exchange: _Exchange,
-        stream_deadline: float,
-    ) -> AsyncGenerator[bytes, None]:
-        settings = self._service.settings
-        first_deadline = min(
-            stream_deadline,
-            exchange.started + settings.first_chunk_timeout_ms / 1000,
-            self._service.clock() + settings.provider_first_chunk_timeout_ms / 1000,
-        )
-        include_usage = (
-            payload.stream_options is not None and payload.stream_options.include_usage
-        )
-        stream = provider.stream(
-            payload, completion_id=exchange.completion_id, created=exchange.created
-        )
-        try:
-            async with asyncio.timeout(self._remaining(first_deadline)):
-                exchange.provider = provider
-                first = await anext(stream, None)
-                self._remaining(first_deadline)
-            if first is None or not first.choices:
-                raise ProviderError()
-            exchange.observe(first, self._service.clock())
-            yield _sse(_chunk_payload(first, include_usage))
-
-            while True:
-                idle_deadline = min(
-                    stream_deadline,
-                    self._service.clock()
-                    + settings.provider_stream_idle_timeout_ms / 1000,
-                )
-                async with asyncio.timeout(self._remaining(idle_deadline)):
-                    chunk = await anext(stream, None)
-                    self._remaining(idle_deadline)
-                if chunk is None:
-                    return
-                exchange.observe(chunk, self._service.clock())
-                if chunk.choices or include_usage:
-                    yield _sse(_chunk_payload(chunk, include_usage))
-        finally:
-            with anyio.CancelScope(shield=True):
-                await stream.aclose()
+            else:
+                error = _api_error(502, exc.code, str(exc))
+            # An already-expired stream can emit the error if the send needs no wait.
+            try:
+                async with asyncio.timeout(remaining):
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": _sse(error.model_dump_json()),
+                            "more_body": False,
+                        }
+                    )
+            except TimeoutError:
+                return

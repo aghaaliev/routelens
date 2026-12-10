@@ -19,13 +19,14 @@ from sqlalchemy import (
     Numeric,
     Table,
     Text,
+    inspect,
     text,
 )
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from .contracts import Tier
+from .contracts import RoutingReason, Tier
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ class RequestTelemetry:
     estimated_cost_usd: Decimal | None
     fallback_triggered: bool
     pricing_revision: str | None
+    router_reason: RoutingReason | None = None
+    router_latency_ms: float | None = None
 
 
 class TelemetryStore(Protocol):
@@ -66,6 +69,8 @@ REQUEST_TELEMETRY = Table(
     Column("cache_hit", Boolean, nullable=False),
     Column("router_score", Double),
     Column("selected_tier", Text),
+    Column("router_reason", Text),
+    Column("router_latency_ms", Double),
     Column("provider", Text),
     Column("model", Text),
     Column("ttft_ms", Double),
@@ -80,6 +85,7 @@ REQUEST_TELEMETRY = Table(
 
 class PostgresTelemetryStore:
     def __init__(self, url: URL | str, *, schema: str | None = None) -> None:
+        self._schema = schema
         self._engine = create_async_engine(
             url,
             pool_pre_ping=True,
@@ -99,7 +105,7 @@ class PostgresTelemetryStore:
                         "SELECT pg_advisory_xact_lock(hashtext('routelens.request_telemetry'))"
                     )
                 )
-                await connection.run_sync(REQUEST_TELEMETRY.create, checkfirst=True)
+                await connection.run_sync(self._prepare_table)
             self._prepared = True
 
         statement = insert(REQUEST_TELEMETRY).values(asdict(record))
@@ -111,6 +117,29 @@ class PostgresTelemetryStore:
 
     async def close(self) -> None:
         await self._engine.dispose()
+
+    def _prepare_table(self, connection: Connection) -> None:
+        REQUEST_TELEMETRY.create(connection, checkfirst=True)
+        columns = {
+            column["name"]
+            for column in inspect(connection).get_columns(
+                REQUEST_TELEMETRY.name, schema=self._schema
+            )
+        }
+        missing = [
+            f"ADD COLUMN {name} {sql_type}"
+            for name, sql_type in (
+                ("router_reason", "TEXT"),
+                ("router_latency_ms", "DOUBLE PRECISION"),
+            )
+            if name not in columns
+        ]
+        if missing:
+            quote = connection.dialect.identifier_preparer.quote
+            table = quote(REQUEST_TELEMETRY.name)
+            if self._schema is not None:
+                table = f"{quote(self._schema)}.{table}"
+            connection.exec_driver_sql(f"ALTER TABLE {table} {', '.join(missing)}")
 
 
 class TelemetryReservation:
