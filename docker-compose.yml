@@ -47,6 +47,7 @@ services:
         RUN uv sync --locked --no-dev --no-install-project
         COPY gateway/__init__.py gateway/__init__.py
         COPY gateway/app gateway/app
+        COPY ml_router/artifacts ml_router/artifacts
         RUN uv sync --locked --no-dev --no-editable
         CMD ["/app/.venv/bin/uvicorn", "gateway.app:app", "--host", "0.0.0.0", "--port", "8000"]
     env_file:

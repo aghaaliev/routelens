@@ -1,0 +1,101 @@
+{
+  "artifact_sha256": "0c68f5dd43ad994bff44da744b1fff2804f86426b16894b76583fa3e0c2eaadb",
+  "dataset_sha256": "1694a695c43e81c030a9cfd6f38fda6f104f0deb93cf7bb9a4c3d55d8eaad203",
+  "evaluated_split": "test",
+  "split_counts": {
+    "train": {
+      "tier_1": 135,
+      "tier_2": 135,
+      "tier_3": 135
+    },
+    "validation": {
+      "tier_1": 36,
+      "tier_2": 36,
+      "tier_3": 36
+    },
+    "test": {
+      "tier_1": 36,
+      "tier_2": 36,
+      "tier_3": 36
+    }
+  },
+  "split_group_counts": {
+    "train": 45,
+    "validation": 36,
+    "test": 36
+  },
+  "vocabulary_size": 2400,
+  "model_version": 1,
+  "classifier": "Multinomial logistic regression",
+  "scikit_learn_version": "1.10.0",
+  "onnxruntime_version": "1.32.0",
+  "selected_alpha": 4.0,
+  "validation_candidates": [
+    {
+      "alpha": 20.0,
+      "macro_f1": 0.9338953284158764
+    },
+    {
+      "alpha": 4.0,
+      "macro_f1": 0.9530143084146677
+    },
+    {
+      "alpha": 1.0,
+      "macro_f1": 0.9530143084146677
+    },
+    {
+      "alpha": 0.25,
+      "macro_f1": 0.9530143084146677
+    },
+    {
+      "alpha": 0.0625,
+      "macro_f1": 0.9530143084146677
+    }
+  ],
+  "accuracy": 0.8333333333333334,
+  "macro_f1": 0.8333261391146075,
+  "per_tier": {
+    "tier_1": {
+      "precision": 0.7674418604651163,
+      "recall": 0.9166666666666666,
+      "f1": 0.8354430379746836,
+      "support": 36
+    },
+    "tier_2": {
+      "precision": 0.8484848484848485,
+      "recall": 0.7777777777777778,
+      "f1": 0.8115942028985508,
+      "support": 36
+    },
+    "tier_3": {
+      "precision": 0.90625,
+      "recall": 0.8055555555555556,
+      "f1": 0.8529411764705882,
+      "support": 36
+    }
+  },
+  "confusion_matrix": {
+    "labels": [
+      "tier_1",
+      "tier_2",
+      "tier_3"
+    ],
+    "rows": [
+      [
+        33,
+        2,
+        1
+      ],
+      [
+        6,
+        28,
+        2
+      ],
+      [
+        4,
+        3,
+        29
+      ]
+    ]
+  }
+}

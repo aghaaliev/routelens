@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 from .contracts import CosineSimilarity, Nonempty, PositiveInt, Tier, UnitScore
+from .router_features import DEFAULT_ROUTER_ARTIFACT
 
 type UpstreamName = Literal["primary", "fallback"]
 
@@ -43,7 +44,7 @@ class Settings(BaseSettings):
     fallback_tier_1_model: Nonempty | None = None
     fallback_tier_2_model: Nonempty | None = None
     fallback_tier_3_model: Nonempty | None = None
-    router_model_path: Path | None = None
+    router_model_path: Path | None = DEFAULT_ROUTER_ARTIFACT
     pricing_file: Path | None = None
 
     redis_url: RedisDsn | None = None
